@@ -120,10 +120,10 @@ class StudioRaftScene {
     c.width = 16; c.height = 512;
     const ctx = c.getContext("2d");
     const g = ctx.createLinearGradient(0, 0, 0, 512);
-    g.addColorStop(0, "#c9b7a3");
-    g.addColorStop(0.42, "#dccfbe");
-    g.addColorStop(0.7, "#e6dccd");
-    g.addColorStop(1, "#d3c4b1");
+    g.addColorStop(0, "#a9937e");
+    g.addColorStop(0.42, "#c9b6a1");
+    g.addColorStop(0.7, "#dccdb9");
+    g.addColorStop(1, "#c3b09b");
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, 16, 512);
     const tex = new THREE.CanvasTexture(c);
@@ -251,11 +251,14 @@ class StudioRaftScene {
     this.scene.add(floor);
 
     // Refined matte ceramic pedestal ring with brushed titanium inlays
+    const plinthSide = new THREE.MeshStandardMaterial({ color: 0x77614e, roughness: 0.42, metalness: 0.32 });
+    const plinthTop = new THREE.MeshStandardMaterial({ color: 0xe2d5c3, roughness: 0.7, metalness: 0.02 });
     const plinth = new THREE.Mesh(
-      new THREE.CylinderGeometry(5.55, 5.75, 0.14, 72),
-      new THREE.MeshStandardMaterial({ color: 0xd9ccba, roughness: 0.62, metalness: 0.06 })
+      new THREE.CylinderGeometry(5.05, 5.18, 0.18, 96),
+      [plinthSide, plinthTop, plinthSide]
     );
-    plinth.position.y = -0.01;
+    plinth.position.y = -0.03;
+    plinth.castShadow = true;
     plinth.receiveShadow = true;
     this.scene.add(plinth);
 
@@ -347,8 +350,8 @@ class StudioRaftScene {
       const t = p / 0.33;
       this.cam.targetYaw = 0.58 + t * 0.42;
       this.cam.targetPitch = 0.42 + t * 0.08;
-      this.cam.targetDist = this.responsiveDist(15.2 - t * 1.4);
-      this.cam.targetLook.set(-2.4, 0.55, 0.3);
+      this.cam.targetDist = this.responsiveDist(16.0 - t * 2.2);
+      this.cam.targetLook.set(-2.05, 0.55, 0.3);
     } else if (p < 0.66) {
       const t = (p - 0.33) / 0.33;
       this.cam.targetYaw = 1.0 + t * 0.62;
@@ -365,10 +368,11 @@ class StudioRaftScene {
   }
 
   resetCamera() {
+    const narrow = (this.host.clientWidth || window.innerWidth) < (this.host.clientHeight || window.innerHeight);
     this.cam.targetYaw = 0.55;
-    this.cam.targetPitch = 0.33;
-    this.cam.targetDist = this.responsiveDist(13.4);
-    this.cam.targetLook.set(0, 0.65, 0);
+    this.cam.targetPitch = narrow ? 0.46 : 0.33;
+    this.cam.targetDist = this.responsiveDist(narrow ? 13.9 : 13.4);
+    this.cam.targetLook.set(0, 0.42, 0);
   }
 
   focusNode(id) {
@@ -386,7 +390,7 @@ class StudioRaftScene {
   spawnRipple(pos, colorHex, maxRadius = 4.6, y = 0.14) {
     if (!this.useWebGL || state.reducedMotion) return;
     const mesh = new THREE.Mesh(
-      new THREE.RingGeometry(0.46, 0.52, 64),
+      new THREE.RingGeometry(0.505, 0.52, 96),
       new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 0.5, side: THREE.DoubleSide, depthWrite: false })
     );
     mesh.rotation.x = -Math.PI / 2;
@@ -453,16 +457,30 @@ class StudioRaftScene {
       attenuationColor: new THREE.Color(0xffffff),
       attenuationDistance: 6,
     });
+    const profile = [
+      [0.49, -0.75], [0.54, -0.71], [0.56, -0.62], [0.56, 0.62],
+      [0.54, 0.71], [0.49, 0.75]
+    ].map((p) => new THREE.Vector2(p[0], p[1]));
+    glassMat.side = THREE.FrontSide;
     glassMat.onBeforeCompile = (shader) => {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        "#include <opaque_fragment>",
-        "float fres = pow(1.0 - abs(dot(normalize(normal), normalize(vViewPosition))), 2.4);\n" +
-        "outgoingLight += vec3(1.0, 0.97, 0.92) * fres * 0.42;\n" +
-        "diffuseColor.a = clamp(diffuseColor.a + fres * 0.38, 0.0, 0.9);\n" +
+      shader.vertexShader = "varying vec3 vShellN;\nvarying vec3 vShellV;\n" + shader.vertexShader;
+      shader.vertexShader = shader.vertexShader.replace("#include <begin_vertex>", "#include <begin_vertex>" + "\n" +
+        "vShellN = normalize(normalMatrix * normal);" + "\n" +
+        "vShellV = -(modelViewMatrix * vec4(position, 1.0)).xyz;");
+      shader.fragmentShader = "varying vec3 vShellN;\nvarying vec3 vShellV;\n" + shader.fragmentShader;
+      shader.fragmentShader = shader.fragmentShader.replace("#include <opaque_fragment>", [
+        "vec3 sn = normalize(vShellN);",
+        "float fres = pow(1.0 - abs(dot(sn, normalize(vShellV))), 1.7);",
+        "float strip = exp(-pow((sn.x + 0.66) * 8.5, 2.0)) * step(0.0, sn.z);",
+        "float strip2 = exp(-pow((sn.x - 0.82) * 13.0, 2.0)) * step(0.0, sn.z);",
+        "vec3 edgeCol = diffuseColor.rgb * vec3(0.46, 0.40, 0.34);",
+        "outgoingLight = mix(outgoingLight, edgeCol, fres * 0.72);",
+        "outgoingLight = mix(outgoingLight, vec3(1.0, 0.98, 0.93), clamp(strip * 0.85 + strip2 * 0.55, 0.0, 1.0));",
+        "diffuseColor.a = clamp(diffuseColor.a * 0.42 + fres * 0.58 + strip * 0.48 + strip2 * 0.30, 0.0, 0.92);",
         "#include <opaque_fragment>"
-      );
+      ].join("\n"));
     };
-    const glass = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.52, 1.5, 64), glassMat);
+    const glass = new THREE.Mesh(new THREE.LatheGeometry(profile, 64), glassMat);
     glass.position.y = 1.1;
     glass.userData = { type: "node", id };
     bodyGroup.add(glass);
@@ -489,6 +507,21 @@ class StudioRaftScene {
       color: 0x2f78b8,
       toneMapped: false,
     });
+    coreMat.onBeforeCompile = (shader) => {
+      const decl = "varying vec3 vShellN;\nvarying vec3 vShellV;\n";
+      shader.vertexShader = decl + shader.vertexShader;
+      shader.vertexShader = shader.vertexShader.replace("#include <begin_vertex>", "#include <begin_vertex>" + "\n" +
+        "vShellN = normalize(normalMatrix * normal);" + "\n" +
+        "vShellV = -(modelViewMatrix * vec4(position, 1.0)).xyz;");
+      shader.fragmentShader = decl + shader.fragmentShader;
+      shader.fragmentShader = shader.fragmentShader.replace("#include <opaque_fragment>", [
+        "float coreFacing = abs(dot(normalize(vShellN), normalize(vShellV)));",
+        "float coreInner = pow(coreFacing, 3.0);",
+        "outgoingLight = mix(outgoingLight * 0.73, outgoingLight, smoothstep(0.0, 0.65, coreFacing));",
+        "outgoingLight += (vec3(1.0) - outgoingLight) * coreInner * 0.28 * min(1.0, length(outgoingLight) * 1.5);",
+        "#include <opaque_fragment>"
+      ].join("\n"));
+    };
     const core = new THREE.Mesh(new THREE.CapsuleGeometry(0.27, 0.92, 12, 32), coreMat);
     core.position.y = 1.1;
     core.userData = { type: "node", id };
@@ -576,23 +609,34 @@ class StudioRaftScene {
     const boxes = [];
     for (const rec of this.nodes.values()) {
       const lift = rec.bodyGroup.position.y;
-      const top = proj(rec.pos.x, lift + 2.0, rec.pos.z);
+      const hasRing = rec.crown.visible || rec.staleRing.visible;
+      const top = proj(rec.pos.x, lift + (hasRing ? 2.40 : 2.08), rec.pos.z);
       const bot = proj(rec.pos.x, Math.min(lift, 0) + 0.02, rec.pos.z);
-      const edge = proj(rec.pos.x + 0.72, lift + 1.0, rec.pos.z);
-      const halfW = Math.max(12, Math.abs(edge.x - top.x));
-      boxes.push({ id: rec.data ? rec.data.id : 0, l: top.x - halfW, r: top.x + halfW, t: top.y - 2, b: bot.y + 2 });
+      const ctr = proj(rec.pos.x, lift + 0.3, rec.pos.z);
+      const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0);
+      const edge = proj(rec.pos.x + right.x * 0.82, lift + 0.3 + right.y * 0.82, rec.pos.z + right.z * 0.82);
+      const halfW = Math.max(12, Math.abs(edge.x - ctr.x));
+      boxes.push({ id: rec.data ? rec.data.id : 0, l: ctr.x - halfW, r: ctr.x + halfW, t: top.y - 4, b: bot.y + 12 });
     }
     const placed = [];
+    const hud = [];
+    for (const el of document.querySelectorAll(".status-pill, .pill-btn, .mode-chip, .scene-legend, .control-dock, .mobile-summary, .side-drawer:not(.closed)")) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) hud.push({ l: r.left - 4, r: r.right + 4, t: r.top - 4, b: r.bottom + 4 });
+    }
     const items = [];
     for (const rec of this.nodes.values()) {
       if (!rec.label) continue;
       const lift = rec.bodyGroup.position.y;
-      const topY = lift + (rec.crown.visible || rec.staleRing.visible ? 2.62 : 2.22);
+      const topY = lift + (rec.crown.visible || rec.staleRing.visible ? 2.46 : 2.12);
       const p = proj(rec.pos.x, topY, rec.pos.z);
       const bot = proj(rec.pos.x, Math.min(lift, 0) + 0.02, rec.pos.z);
       if (p.z > 1) { rec.label.style.display = 'none'; continue; }
       rec.label.style.display = '';
-      items.push({ rec, x: p.x, y: p.y, by: bot.y, w: rec.label.offsetWidth || 90, h: rec.label.offsetHeight || 24 });
+      const ownBox = boxes.find((b) => rec.data && b.id === rec.data.id);
+      const anchorY = ownBox ? ownBox.t - 2 : p.y;
+      const bottomY = ownBox ? ownBox.b : bot.y;
+      items.push({ rec, x: p.x, y: anchorY, by: bottomY, w: rec.label.offsetWidth || 90, h: rec.label.offsetHeight || 24 });
     }
     items.sort((a, b) => b.y - a.y);
     const overlapArea = (rc, o) => {
@@ -614,8 +658,12 @@ class StudioRaftScene {
         push(it.x + s * 16, it.y - 5, 4 + s * 5);
       }
       const midY = (it.y + it.by) / 2;
-      push(it.x - lw / 2 - 18, midY + lh / 2, 16);
-      push(it.x + lw / 2 + 18, midY + lh / 2, 16);
+      const ownBox = boxes.find((b) => b.id === own);
+      const ownHalf = ownBox ? (ownBox.r - ownBox.l) / 2 : 18;
+      push(it.x - lw / 2 - ownHalf - 8, midY + lh / 2, 22);
+      push(it.x + lw / 2 + ownHalf + 8, midY + lh / 2, 22);
+      push(it.x - lw * 0.72 - 10, it.y - 5, 12);
+      push(it.x + lw * 0.72 + 10, it.y - 5, 12);
       push(it.x, it.by + lh + 8, 34);
       push(it.x - lw * 0.55, it.by + lh + 6, 38);
       push(it.x + lw * 0.55, it.by + lh + 6, 38);
@@ -627,11 +675,20 @@ class StudioRaftScene {
         const rc = rectAt(cx, by);
         let pen = c.cost + Math.abs(cx - c.cx) * 0.4;
         for (const o of placed) pen += overlapArea(rc, o) * 4;
-        for (const o of others) pen += overlapArea(rc, o) * 2.5;
+        for (const o of others) pen += overlapArea(rc, o) * 4;
+        for (const o of hud) pen += overlapArea(rc, o) * 6;
         if (rc.t < 64) pen += 800;
         if (!best || pen < best.pen) best = { cx, by, pen };
       }
-      placed.push(rectAt(best.cx, best.by));
+      const finalRect = rectAt(best.cx, best.by);
+      const drawerEl = $("side-drawer");
+      let covered = false;
+      if (drawerEl && !drawerEl.classList.contains("closed")) {
+        const d = drawerEl.getBoundingClientRect();
+        covered = overlapArea(finalRect, { l: d.left, r: d.right, t: d.top, b: d.bottom }) > 0;
+      }
+      it.rec.label.style.visibility = covered ? "hidden" : "";
+      placed.push(finalRect);
       it.rec.label.style.transform = 'translate(' + Math.round(best.cx) + 'px,' + Math.round(best.by) + 'px) translate(-50%,-100%)';
     }
   }
@@ -694,15 +751,15 @@ class StudioRaftScene {
       }
       if (!nd.alive) {
         setCore(0x3a332e, 0x000000, 0, 0x000000, 0, 1);
-        rec.glassMat.opacity = 0.72;
+        rec.glassMat.opacity = 1.0;
         rec.glassMat.color.setHex(0x6b6058);
       } else if (isStale) {
-        setCore(0x8a5a3c, 0x9a5a30, 0.35, 0xc07a48, 0.18, 1.6);
+        setCore(0x745543, 0x9a5a30, 0.35, 0xc07a48, 0.0, 1.6);
       } else if (isLeader) {
         setCore(0xff9a2e, 0xff7a18, 3.1, 0xff9a3c, 0.55, 2.0);
         leaderRec = rec;
       } else if (isCand) {
-        setCore(0x7fe3ee, 0x14b8cc, 2.0, 0x2cc4d6, 0.7, 2.3);
+        setCore(0x119a9f, 0x14b8cc, 2.0, 0x1fb3b8, 0.42, 1.9);
       } else {
         setCore(0x1f6fb8, 0x1d6cb0, 1.6, 0x2f7fc4, 0.28, 1.45);
       }
@@ -779,7 +836,7 @@ class StudioRaftScene {
     const isSnap = ev.kind === "install_snapshot";
 
     if (isVote) {
-      this.spawnRipple(fromRec.pos, 0x0f8596, 2.8, 0.16);
+      this.spawnRipple(fromRec.pos, 0x0f8596, 1.65, 0.16);
     }
 
     const count = isSnap ? 4 : 1;
@@ -864,31 +921,63 @@ class StudioRaftScene {
   animate() {
     requestAnimationFrame(() => this.animate());
     const now = performance.now();
-    const dt = Math.min(0.05, (now - this.lastFrame) / 1000);
+    const dt = Math.min(0.5, Math.max(0, (now - this.lastFrame) / 1000));
     this.lastFrame = now;
 
     // Damped spring camera interpolation
-    const ease = state.reducedMotion ? 1 : Math.min(1, dt * 6.5);
+    const ease = state.reducedMotion ? 1 : 1 - Math.exp(-dt * 6.5);
     this.cam.yaw += (this.cam.targetYaw - this.cam.yaw) * ease;
     this.cam.pitch += (this.cam.targetPitch - this.cam.pitch) * ease;
     this.cam.dist += (this.cam.targetDist - this.cam.dist) * ease;
     this.cam.look.lerp(this.cam.targetLook, ease);
     this.cam.pulse *= Math.pow(0.04, dt);
 
-    const r = this.cam.dist - this.cam.pulse;
+    // Keep the cluster in the uncovered area while the desktop inspector is open.
+    const hostW = this.host.clientWidth || window.innerWidth;
+    const drawer = $("side-drawer");
+    const drawerOpen = !state.inIntro && hostW > 780 && drawer && !drawer.classList.contains("closed");
+    if (this.drawerShift === undefined) this.drawerShift = 0;
+    this.drawerShift += ((drawerOpen ? 1 : 0) - this.drawerShift) * (state.reducedMotion ? 1 : Math.min(1, dt * 8));
+    const r = (this.cam.dist - this.cam.pulse) * (1 + 0.32 * this.drawerShift);
+    const viewLook = this.cam.look.clone();
+    if (this.drawerShift > 0.0001) {
+      const occupied = drawer ? drawer.offsetWidth + 24 : 416;
+      const aspect = hostW / Math.max(1, this.host.clientHeight || window.innerHeight);
+      const visibleW = 2 * r * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)) * aspect;
+      const shift = visibleW * (occupied / hostW) * 0.5 * this.drawerShift;
+      viewLook.x += Math.cos(this.cam.yaw) * shift;
+      viewLook.z -= Math.sin(this.cam.yaw) * shift;
+    }
+    if (this.useWebGL) {
+      const summary = $("mobile-summary");
+      const showSummary = summary && !summary.classList.contains("hidden") && getComputedStyle(summary).display !== "none";
+      const hostH = this.host.clientHeight || window.innerHeight;
+      const offset = showSummary ? Math.round(hostH * 0.065) : 0;
+      const key = offset ? hostW + ":" + hostH + ":" + offset : "";
+      if ((this.viewOffsetKey || "") !== key) {
+        if (offset) this.camera.setViewOffset(hostW, hostH, 0, offset, hostW, hostH);
+        else this.camera.clearViewOffset();
+        this.viewOffsetKey = key;
+      }
+    }
     this.camera.position.set(
-      this.cam.look.x + r * Math.cos(this.cam.pitch) * Math.sin(this.cam.yaw),
-      this.cam.look.y + r * Math.sin(this.cam.pitch),
-      this.cam.look.z + r * Math.cos(this.cam.pitch) * Math.cos(this.cam.yaw)
+      viewLook.x + r * Math.cos(this.cam.pitch) * Math.sin(this.cam.yaw),
+      viewLook.y + r * Math.sin(this.cam.pitch),
+      viewLook.z + r * Math.cos(this.cam.pitch) * Math.cos(this.cam.yaw)
     );
-    this.camera.lookAt(this.cam.look);
+    this.camera.lookAt(viewLook);
 
     // Update node monolith springs
     for (const rec of this.nodes.values()) {
       const k = 42, damp = 9;
-      const acc = (rec.targetLift - rec.lift) * k - rec.liftVel * damp;
-      rec.liftVel += acc * dt;
-      rec.lift += rec.liftVel * dt;
+      // Substep so slow frames keep real-time motion without destabilizing the spring.
+      const steps = Math.max(1, Math.ceil(dt / 0.016));
+      const h = dt / steps;
+      for (let i = 0; i < steps; i++) {
+        const acc = (rec.targetLift - rec.lift) * k - rec.liftVel * damp;
+        rec.liftVel += acc * h;
+        rec.lift += rec.liftVel * h;
+      }
       if (state.reducedMotion) rec.lift = rec.targetLift;
       rec.bodyGroup.position.y = rec.lift;
 
@@ -899,8 +988,8 @@ class StudioRaftScene {
       // Candidate cores pulse teal only while the node really is a candidate.
       if (rec.kind === "candidate") {
         const pulse = state.reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(now * 0.007);
-        rec.coreMat.color.setRGB(0.08 + pulse * 0.18, 0.55 + pulse * 0.32, 0.62 + pulse * 0.28);
-        rec.glow.material.opacity = 0.4 + pulse * 0.45;
+        rec.coreMat.color.setRGB(0.01 + pulse * 0.03, 0.34 + pulse * 0.25, 0.37 + pulse * 0.23);
+        rec.glow.material.opacity = 0.25 + pulse * 0.25;
         if (rec.candRing) {
           rec.candRing.material.opacity = 0.45 + pulse * 0.5;
           const sc = 1 + pulse * 0.08;
@@ -985,7 +1074,7 @@ class StudioRaftScene {
       const eased = 1 - Math.pow(1 - raw, 3);
       const sc = 1 + eased * rp.maxScale;
       rp.mesh.scale.set(sc, sc, 1);
-      rp.mesh.material.opacity = (1 - raw) * 0.55;
+      rp.mesh.material.opacity = (1 - raw) * 0.65;
     }
 
     this.renderer.render(this.scene, this.camera);
@@ -1033,6 +1122,7 @@ function enterClusterMode() {
   $("btn-skip-intro").classList.add("hidden");
   $("control-dock").classList.remove("hidden");
   $("scene-legend").classList.remove("hidden");
+  $("mobile-summary").classList.remove("hidden");
   if (location.hash !== "#cluster") history.replaceState(null, "", "#cluster");
   scene.resetCamera();
 }
@@ -1045,6 +1135,7 @@ function enterIntroMode() {
   $("btn-skip-intro").classList.remove("hidden");
   $("control-dock").classList.add("hidden");
   $("scene-legend").classList.add("hidden");
+  $("mobile-summary").classList.add("hidden");
   history.replaceState(null, "", "#intro");
   scene.setIntroCamera(0);
 }
@@ -1252,6 +1343,20 @@ function applyClusterSnapshot(snap) {
   $("m-commit").textContent = String(maxCommit);
   $("m-tput").textContent = (snap.throughput_ops_sec || 0).toFixed(1) + "/s";
 
+  $("mobile-commit").textContent = String(maxCommit);
+  $("mobile-tput").textContent = (snap.throughput_ops_sec || 0).toFixed(1) + "/s";
+  const mobileNodes = $("mobile-summary-nodes");
+  const mobileHtml = nodes.map((nd) => {
+    const stale = nd.alive && lv.stale.has(nd.id);
+    const kind = !nd.alive ? "offline" : stale ? "stale" : nd.role === "Leader" ? "leader" : (nd.role === "Candidate" || nd.role === "PreCandidate") ? "candidate" : "follower";
+    const role = !nd.alive ? "Offline" : stale ? "Stale" : nd.role === "PreCandidate" ? "Pre-vote" : nd.role === "Candidate" ? "Candidate" : nd.role;
+    return '<button class="mobile-summary-node ' + kind + '" data-node="' + Number(nd.id) + '"><b>N' + Number(nd.id) + '</b><span>' + escapeHtml(role) + '</span><span class="ms-term">t' + Number(nd.term) + '</span></button>';
+  }).join("");
+  if (mobileNodes.dataset.html !== mobileHtml) {
+    mobileNodes.innerHTML = mobileHtml;
+    mobileNodes.dataset.html = mobileHtml;
+  }
+
   scene.syncCluster(snap);
   renderInspector();
   renderLinkMatrix();
@@ -1310,6 +1415,16 @@ function connectSSE() {
 // =========================================================================
 // WIRE EVENTS & KEYBOARD SHORTCUTS
 // =========================================================================
+$("mobile-summary-nodes").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-node]");
+  if (!btn) return;
+  const id = Number(btn.dataset.node);
+  state.selectedNode = id;
+  scene.focusNode(id);
+  openDrawer("node");
+  renderInspector();
+});
+
 $("intro-overlay").addEventListener("scroll", () => {
   const el = $("intro-overlay");
   const maxScroll = Math.max(1, el.scrollHeight - el.clientHeight);

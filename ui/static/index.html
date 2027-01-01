@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>quorumkv — Live Raft Cluster</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27%3E%3Crect width=%2716%27 height=%2716%27 rx=%273%27 fill=%27%231f1a16%27/%3E%3Ccircle cx=%278%27 cy=%278%27 r=%274%27 fill=%27%23e8792b%27/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -82,6 +83,15 @@
     <span><i class="swatch jade"></i>Snapshot / Commit</span>
     <span><i class="swatch vermilion"></i>Partitioned</span>
   </div>
+
+  <!-- Per-node state on tall phones -->
+  <section id="mobile-summary" class="mobile-summary hidden" aria-label="Node status">
+    <div class="mobile-summary-head">
+      <strong>Nodes</strong>
+      <span>Commit <b class="mono" id="mobile-commit">0</b><span class="mobile-gap">Throughput <b class="mono" id="mobile-tput">0.0/s</b></span></span>
+    </div>
+    <div class="mobile-summary-nodes" id="mobile-summary-nodes"></div>
+  </section>
 
   <!-- Floating bottom control dock -->
   <nav id="control-dock" class="control-dock hidden" aria-label="Cluster controls">
