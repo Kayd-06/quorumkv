@@ -227,7 +227,7 @@ go run ./bench -csv bench/results.csv
 
 ## Verification
 
-`quorumkv` is verified at two independent levels: deterministic in-memory simulation (`sim/`, 2,400+ seeds) and **real multi-process Jepsen-style linearizability verification** (`jepsen/`) checked with [Porcupine](https://github.com/anishathalye/porcupine).
+`quorumkv` is verified at three independent levels: **formal TLA+ model checking** ([`spec/quorumkv.tla`](spec/README.md) with TLC, verifying ElectionSafety, LogMatching, LeaderCompleteness, StateMachineSafety, CommittedEntriesNeverLost, OneConfChangeInFlight, and MembershipConsistent plus reproducing the seed-1097 bug), deterministic in-memory simulation (`sim/`, 2,400+ seeds), and **real multi-process Jepsen-style linearizability verification** (`jepsen/`) checked with [Porcupine](https://github.com/anishathalye/porcupine).
 
 ### What is checked (`jepsen/`)
 

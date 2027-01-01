@@ -6,6 +6,7 @@
 - [Architecture](architecture.md)
 - [Consistency Model](consistency.md)
 - [Verification](verification.md)
+  - [TLA+ Formal Specification](tla-spec.md)
 - [Benchmarks](benchmarks.md)
 - [Operations Guide](ops-guide.md)
 - [API Reference](api-reference.md)
