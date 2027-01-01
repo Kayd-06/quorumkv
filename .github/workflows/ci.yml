@@ -46,7 +46,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Run raft unit tests with race detector
-        run: go test -race -v ./raft/...
+        run: go test -race -v ./raft/... ./wal/...
 
   sim-tests:
     name: Deterministic Simulation (1,200 seeds, race)

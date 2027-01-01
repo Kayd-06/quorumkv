@@ -552,3 +552,137 @@ func TestNodeApplyChannel(t *testing.T) {
 		t.Fatalf("timed out waiting for ApplyCh")
 	}
 }
+
+func TestLeaderSendsInstallSnapshotWhenCompacted(t *testing.T) {
+	st := NewMemoryStorage()
+	_ = st.SetHardState(HardState{Term: 2, Vote: 1, Commit: 5})
+	_ = st.Append([]Entry{
+		{Index: 1, Term: 1, Data: []byte("a")},
+		{Index: 2, Term: 1, Data: []byte("b")},
+		{Index: 3, Term: 2, Data: []byte("c")},
+		{Index: 4, Term: 2, Data: []byte("d")},
+		{Index: 5, Term: 2, Data: []byte("e")},
+	})
+	snap := Snapshot{
+		Metadata: SnapshotMetadata{
+			Index:     4,
+			Term:      2,
+			ConfState: ConfState{Voters: []NodeID{1, 2, 3}},
+		},
+		Data: []byte("snap-at-4"),
+	}
+	if err := st.SaveSnapshot(snap); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Compact(4); err != nil {
+		t.Fatal(err)
+	}
+
+	rn, err := NewRawNode(Config{
+		ID:            1,
+		Peers:         []NodeID{1, 2, 3},
+		ElectionTick:  10,
+		HeartbeatTick: 1,
+		PreVote:       false,
+		Storage:       st,
+		Rand:          rand.New(rand.NewSource(1)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make node 1 leader in term 3.
+	rn.raft.becomeCandidate()
+	rn.Step(Message{Type: MsgRequestVoteResp, From: 2, To: 1, Term: 3, Granted: true})
+	rd := rn.Ready()
+	if err := st.Save(rd.HardState, rd.Entries); err != nil {
+		t.Fatal(err)
+	}
+	rn.Advance(rd)
+
+	// Follower 3 has an empty log (ConflictIndex=1 < FirstIndex=5).
+	rn.Step(Message{
+		Type:          MsgAppendEntriesResp,
+		From:          3,
+		To:            1,
+		Term:          3,
+		Success:       false,
+		ConflictTerm:  0,
+		ConflictIndex: 1,
+	})
+	rd = rn.Ready()
+	foundSnap := false
+	for _, m := range rd.Messages {
+		if m.To == 3 && m.Type == MsgInstallSnapshot {
+			foundSnap = true
+			if m.Snapshot == nil || m.Snapshot.Metadata.Index != 4 || !bytes.Equal(m.Snapshot.Data, []byte("snap-at-4")) {
+				t.Fatalf("unexpected snapshot in MsgInstallSnapshot: %+v", m.Snapshot)
+			}
+		}
+	}
+	if !foundSnap {
+		t.Fatalf("expected leader to send MsgInstallSnapshot to lagging follower 3, got %+v", rd.Messages)
+	}
+}
+
+func TestFollowerHandlesInstallSnapshotAndStaleAppend(t *testing.T) {
+	st := NewMemoryStorage()
+	rn, err := NewRawNode(Config{
+		ID:            2,
+		Peers:         []NodeID{1, 2, 3},
+		ElectionTick:  10,
+		HeartbeatTick: 1,
+		Storage:       st,
+		Rand:          rand.New(rand.NewSource(2)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap := Snapshot{
+		Metadata: SnapshotMetadata{
+			Index:     10,
+			Term:      3,
+			ConfState: ConfState{Voters: []NodeID{1, 2, 3}},
+		},
+		Data: []byte("state-10"),
+	}
+	rn.Step(Message{
+		Type:     MsgInstallSnapshot,
+		From:     1,
+		To:       2,
+		Term:     3,
+		Snapshot: &snap,
+	})
+
+	rd := rn.Ready()
+	if rd.Snapshot.IsEmpty() || rd.Snapshot.Metadata.Index != 10 {
+		t.Fatalf("expected Ready.Snapshot at index 10, got %+v", rd.Snapshot)
+	}
+	if err := st.ApplySnapshot(rd.Snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Save(rd.HardState, rd.Entries); err != nil {
+		t.Fatal(err)
+	}
+	rn.Advance(rd)
+
+	if len(rd.Messages) != 1 || rd.Messages[0].Type != MsgInstallSnapshotResp || !rd.Messages[0].Success || rd.Messages[0].MatchIndex != 10 {
+		t.Fatalf("unexpected InstallSnapshotResp: %+v", rd.Messages)
+	}
+
+	// Now send a delayed/stale AppendEntries with PrevLogIndex=5 (< compacted index 10).
+	rn.Step(Message{
+		Type:         MsgAppendEntries,
+		From:         1,
+		To:           2,
+		Term:         3,
+		LogIndex:     5,
+		LogTerm:      2,
+		LeaderCommit: 10,
+	})
+	rd = rn.Ready()
+	if len(rd.Messages) != 1 || rd.Messages[0].Type != MsgAppendEntriesResp || !rd.Messages[0].Success || rd.Messages[0].MatchIndex != 10 {
+		t.Fatalf("expected stale AppendEntries after compaction to ack MatchIndex=10, got %+v", rd.Messages)
+	}
+	rn.Advance(rd)
+}

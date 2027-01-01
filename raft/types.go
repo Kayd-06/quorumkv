@@ -63,14 +63,66 @@ func (e Entry) Clone() Entry {
 	return cp
 }
 
-// PersistentState is the subset of Raft state that must be persisted to stable
-// storage before responding to RPCs (Raft Figure 2).
+// ConfState records the cluster membership at the time a snapshot was taken.
+type ConfState struct {
+	Voters []NodeID
+}
+
+// Clone returns a deep copy of ConfState.
+func (cs ConfState) Clone() ConfState {
+	if cs.Voters == nil {
+		return ConfState{}
+	}
+	cp := make([]NodeID, len(cs.Voters))
+	copy(cp, cs.Voters)
+	return ConfState{Voters: cp}
+}
+
+// SnapshotMetadata describes the log position and membership covered by a Snapshot.
+type SnapshotMetadata struct {
+	Index     uint64
+	Term      uint64
+	ConfState ConfState
+}
+
+// Snapshot captures a point-in-time state machine image along with its Raft
+// metadata (last included index, term, and voter configuration).
+//
+// Note: InstallSnapshot RPCs transmit the full Snapshot in a single message;
+// chunked streaming for multi-gigabyte snapshots is not implemented in PR #2.
+type Snapshot struct {
+	Metadata SnapshotMetadata
+	Data     []byte
+}
+
+// IsEmpty reports whether the snapshot has no included log entries (Index == 0).
+func (s Snapshot) IsEmpty() bool {
+	return s.Metadata.Index == 0
+}
+
+// Clone returns a deep copy of the snapshot.
+func (s Snapshot) Clone() Snapshot {
+	cp := Snapshot{
+		Metadata: SnapshotMetadata{
+			Index:     s.Metadata.Index,
+			Term:      s.Metadata.Term,
+			ConfState: s.Metadata.ConfState.Clone(),
+		},
+	}
+	if s.Data != nil {
+		cp.Data = make([]byte, len(s.Data))
+		copy(cp.Data, s.Data)
+	}
+	return cp
+}
+
+// PersistentState is kept as an alias/helper for callers that only set term and vote.
 type PersistentState struct {
 	Term uint64
 	Vote NodeID
 }
 
-// HardState captures the durable state along with the current commit index.
+// HardState captures the durable Raft state (term, vote, and commit index).
 type HardState struct {
 	Term   uint64
 	Vote   NodeID
@@ -98,6 +150,8 @@ const (
 	MsgRequestVoteResp
 	MsgAppendEntries
 	MsgAppendEntriesResp
+	MsgInstallSnapshot
+	MsgInstallSnapshotResp
 )
 
 // String returns a human-readable message type name.
@@ -115,6 +169,10 @@ func (m MessageType) String() string {
 		return "AppendEntries"
 	case MsgAppendEntriesResp:
 		return "AppendEntriesResp"
+	case MsgInstallSnapshot:
+		return "InstallSnapshot"
+	case MsgInstallSnapshotResp:
+		return "InstallSnapshotResp"
 	default:
 		return fmt.Sprintf("MessageType(%d)", m)
 	}
@@ -130,6 +188,7 @@ type Message struct {
 	LogIndex     uint64 // LastLogIndex for Vote/PreVote, PrevLogIndex for AppendEntries
 	LeaderCommit uint64
 	Entries      []Entry
+	Snapshot     *Snapshot // Non-nil for MsgInstallSnapshot
 
 	// Response fields.
 	Granted       bool
@@ -148,45 +207,61 @@ func (m Message) Clone() Message {
 			cp.Entries[i] = e.Clone()
 		}
 	}
+	if m.Snapshot != nil {
+		s := m.Snapshot.Clone()
+		cp.Snapshot = &s
+	}
 	return cp
 }
 
-// Ready bundles state updates, unstable log entries, committed entries to apply,
-// and outbound messages produced by the Raft state machine.
+// Ready bundles state updates, unstable log entries, an optional incoming
+// snapshot, committed entries to apply, and outbound messages produced by the
+// Raft state machine.
 //
 // Callers must process a Ready in the following order:
-//  1. Persist HardState (Term, Vote) and Entries to Storage when MustSync is true.
-//  2. Send Messages via Transport.
-//  3. Apply CommittedEntries to the state machine.
-//  4. Call Advance(rd) to notify Raft that the Ready has been processed.
+//  1. If !rd.Snapshot.IsEmpty(), persist it via Storage.ApplySnapshot(rd.Snapshot).
+//  2. Persist HardState and Entries to Storage (e.g. Storage.Save) when MustSync is true.
+//  3. Send Messages via Transport.
+//  4. Apply Snapshot (if non-empty) and CommittedEntries to the state machine.
+//  5. Call Advance(rd) to notify Raft that the Ready has been processed.
 type Ready struct {
 	SoftState        *SoftState
 	HardState        HardState
 	MustSync         bool
+	Snapshot         Snapshot
 	Entries          []Entry
 	CommittedEntries []Entry
 	Messages         []Message
 }
 
-// ApplyMsg is delivered on a Node's apply channel for each committed command.
+// ApplyMsg is delivered on a Node's apply channel for each committed command
+// or installed snapshot.
 type ApplyMsg struct {
 	Index        uint64
 	Term         uint64
 	Command      []byte
 	CommandValid bool
+
+	SnapshotValid bool
+	Snapshot      []byte
+	SnapshotTerm  uint64
+	SnapshotIndex uint64
 }
 
 // Status is a point-in-time snapshot of a node's state for inspection and tests.
 type Status struct {
-	ID          NodeID
-	Role        Role
-	Term        uint64
-	Vote        NodeID
-	Lead        NodeID
-	CommitIndex uint64
-	LastApplied uint64
-	LastIndex   uint64
-	LastTerm    uint64
+	ID            NodeID
+	Role          Role
+	Term          uint64
+	Vote          NodeID
+	Lead          NodeID
+	CommitIndex   uint64
+	LastApplied   uint64
+	FirstIndex    uint64
+	LastIndex     uint64
+	LastTerm      uint64
+	SnapshotIndex uint64
+	SnapshotTerm  uint64
 }
 
 var (
@@ -198,4 +273,7 @@ var (
 	ErrCompacted = errors.New("raft: log entry compacted")
 	// ErrOutOfBounds is returned when requesting a log index past the end of the log.
 	ErrOutOfBounds = errors.New("raft: log index out of bounds")
+	// ErrSnapOutOfDate is returned when attempting to apply or save a snapshot
+	// older than the current compacted index.
+	ErrSnapOutOfDate = errors.New("raft: snapshot out of date")
 )

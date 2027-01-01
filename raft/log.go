@@ -1,11 +1,16 @@
 package raft
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
-// raftLog manages the union of persisted Storage entries and in-memory
-// unstable entries not yet flushed to Storage.
+// raftLog manages the union of persisted Storage entries, an optional pending
+// incoming snapshot, and in-memory unstable entries not yet flushed to Storage.
 type raftLog struct {
 	storage Storage
+
+	pendingSnapshot *Snapshot
 
 	// unstable holds entries starting at unstableOffset that have not yet been
 	// persisted to storage (or that overwrite storage entries starting at
@@ -17,27 +22,55 @@ type raftLog struct {
 	applied   uint64
 }
 
-func newRaftLog(storage Storage) (*raftLog, error) {
+func newRaftLog(storage Storage, hs HardState) (*raftLog, error) {
+	firstIdx, err := storage.FirstIndex()
+	if err != nil {
+		return nil, err
+	}
 	lastIdx, err := storage.LastIndex()
 	if err != nil {
 		return nil, err
 	}
+	baseIdx := firstIdx - 1
+	committed := baseIdx
+	if hs.Commit > committed {
+		if hs.Commit <= lastIdx {
+			committed = hs.Commit
+		} else {
+			committed = lastIdx
+		}
+	}
 	return &raftLog{
 		storage:        storage,
 		unstableOffset: lastIdx + 1,
-		committed:      0,
-		applied:        0,
+		committed:      committed,
+		applied:        baseIdx,
 	}, nil
+}
+
+func (l *raftLog) firstIndex() uint64 {
+	if l.pendingSnapshot != nil {
+		return l.pendingSnapshot.Metadata.Index + 1
+	}
+	idx, err := l.storage.FirstIndex()
+	if err != nil {
+		panic(fmt.Sprintf("raft: storage.FirstIndex() failed: %v", err))
+	}
+	return idx
 }
 
 func (l *raftLog) lastIndex() uint64 {
 	if len(l.unstable) > 0 {
 		return l.unstableOffset + uint64(len(l.unstable)) - 1
 	}
-	if l.unstableOffset == 0 {
-		return 0
+	if l.pendingSnapshot != nil {
+		return l.pendingSnapshot.Metadata.Index
 	}
-	return l.unstableOffset - 1
+	idx, err := l.storage.LastIndex()
+	if err != nil {
+		panic(fmt.Sprintf("raft: storage.LastIndex() failed: %v", err))
+	}
+	return idx
 }
 
 func (l *raftLog) lastTerm() uint64 {
@@ -49,8 +82,19 @@ func (l *raftLog) lastTerm() uint64 {
 }
 
 func (l *raftLog) term(i uint64) (uint64, error) {
-	if i == 0 {
-		return 0, nil
+	if i == 0 && l.pendingSnapshot == nil {
+		first, err := l.storage.FirstIndex()
+		if err == nil && first == 1 {
+			return 0, nil
+		}
+	}
+	if l.pendingSnapshot != nil {
+		if i == l.pendingSnapshot.Metadata.Index {
+			return l.pendingSnapshot.Metadata.Term, nil
+		}
+		if i < l.pendingSnapshot.Metadata.Index {
+			return 0, ErrCompacted
+		}
 	}
 	if i > l.lastIndex() {
 		return 0, ErrOutOfBounds
@@ -61,12 +105,21 @@ func (l *raftLog) term(i uint64) (uint64, error) {
 	return l.storage.Term(i)
 }
 
-func (l *raftLog) mustTerm(i uint64) uint64 {
-	t, err := l.term(i)
-	if err != nil {
-		panic(fmt.Sprintf("raft: term(%d) failed: %v", i, err))
+func (l *raftLog) snapshot() (Snapshot, error) {
+	if l.pendingSnapshot != nil {
+		return l.pendingSnapshot.Clone(), nil
 	}
-	return t
+	return l.storage.Snapshot()
+}
+
+// restore stages an incoming snapshot from a leader, discarding unstable entries
+// and advancing committed to the snapshot index.
+func (l *raftLog) restore(snap Snapshot) {
+	cp := snap.Clone()
+	l.pendingSnapshot = &cp
+	l.unstable = nil
+	l.unstableOffset = snap.Metadata.Index + 1
+	l.committed = snap.Metadata.Index
 }
 
 // matchTerm reports whether the log has an entry at index i with term t.
@@ -101,14 +154,12 @@ func (l *raftLog) appendEntries(entries ...Entry) uint64 {
 			l.unstable = append(l.unstable, e.Clone())
 		}
 	case after <= l.unstableOffset:
-		// Overwrites previously persisted (or earlier unstable) entries.
 		l.unstableOffset = after
 		l.unstable = make([]Entry, len(entries))
 		for i, e := range entries {
 			l.unstable[i] = e.Clone()
 		}
 	default:
-		// Truncate unstable suffix and append.
 		keep := after - l.unstableOffset
 		next := make([]Entry, keep+uint64(len(entries)))
 		copy(next, l.unstable[:keep])
@@ -135,6 +186,9 @@ func (l *raftLog) findConflict(entries []Entry) uint64 {
 func (l *raftLog) slice(lo, hi uint64) ([]Entry, error) {
 	if lo >= hi {
 		return nil, nil
+	}
+	if lo < l.firstIndex() {
+		return nil, ErrCompacted
 	}
 	if hi > l.lastIndex()+1 {
 		return nil, ErrOutOfBounds
@@ -165,6 +219,9 @@ func (l *raftLog) slice(lo, hi uint64) ([]Entry, error) {
 
 // entriesFrom returns up to maxCount entries starting at index lo.
 func (l *raftLog) entriesFrom(lo uint64, maxCount int) ([]Entry, error) {
+	if lo < l.firstIndex() {
+		return nil, ErrCompacted
+	}
 	last := l.lastIndex()
 	if lo > last {
 		return nil, nil
@@ -214,21 +271,41 @@ func (l *raftLog) stableTo(index, term uint64) {
 	}
 }
 
-// nextCommittedEntries returns entries in (applied, committed] ready to apply.
+// stableSnapTo clears pendingSnapshot once persisted to Storage.
+func (l *raftLog) stableSnapTo(index uint64) {
+	if l.pendingSnapshot != nil && l.pendingSnapshot.Metadata.Index == index {
+		l.pendingSnapshot = nil
+	}
+}
+
+// nextCommittedEntries returns entries in (max(applied, snapIdx), committed] ready to apply.
 func (l *raftLog) nextCommittedEntries() []Entry {
-	if l.committed <= l.applied {
+	start := l.applied + 1
+	first := l.firstIndex()
+	if start < first {
+		start = first
+	}
+	if l.committed < start {
 		return nil
 	}
-	ents, err := l.slice(l.applied+1, l.committed+1)
+	ents, err := l.slice(start, l.committed+1)
 	if err != nil {
-		panic(fmt.Sprintf("raft: failed to slice committed entries (%d, %d]: %v", l.applied, l.committed, err))
+		if errors.Is(err, ErrCompacted) {
+			return nil
+		}
+		panic(fmt.Sprintf("raft: failed to slice committed entries [%d, %d]: %v", start, l.committed, err))
 	}
 	return ents
 }
 
 // hasNextCommittedEntries reports whether there are committed entries not yet applied.
 func (l *raftLog) hasNextCommittedEntries() bool {
-	return l.committed > l.applied
+	start := l.applied + 1
+	first := l.firstIndex()
+	if start < first {
+		start = first
+	}
+	return l.committed >= start
 }
 
 // appliedTo advances the applied watermark to index.
@@ -242,11 +319,12 @@ func (l *raftLog) appliedTo(index uint64) {
 	l.applied = index
 }
 
-// findFirstIndexOfTerm returns the smallest index >= 1 whose entry has term t,
-// searching backwards from startIdx (where log[startIdx].Term == t).
+// findFirstIndexOfTerm returns the smallest retained index >= firstIndex whose
+// entry has term t, searching backwards from startIdx.
 func (l *raftLog) findFirstIndexOfTerm(startIdx, t uint64) uint64 {
+	first := l.firstIndex()
 	idx := startIdx
-	for idx > 1 {
+	for idx > first {
 		prevTerm, err := l.term(idx - 1)
 		if err != nil || prevTerm != t {
 			break
@@ -256,9 +334,10 @@ func (l *raftLog) findFirstIndexOfTerm(startIdx, t uint64) uint64 {
 	return idx
 }
 
-// findLastIndexOfTerm returns the largest index in the log with term t, or 0 if none.
+// findLastIndexOfTerm returns the largest retained index in the log with term t, or 0 if none.
 func (l *raftLog) findLastIndexOfTerm(t uint64) uint64 {
-	for idx := l.lastIndex(); idx >= 1; idx-- {
+	first := l.firstIndex()
+	for idx := l.lastIndex(); idx >= first; idx-- {
 		et, err := l.term(idx)
 		if err != nil {
 			break
@@ -267,7 +346,9 @@ func (l *raftLog) findLastIndexOfTerm(t uint64) uint64 {
 			return idx
 		}
 		if et < t {
-			// Terms are monotonically non-decreasing in a valid Raft log.
+			break
+		}
+		if idx == 0 {
 			break
 		}
 	}

@@ -26,7 +26,12 @@ func TestDeterminism(t *testing.T) {
 		}
 		logs := make(map[raft.NodeID][]raft.Entry)
 		for _, id := range c.Peers() {
-			logs[id] = c.Storage(id).AllEntries()
+			first, _ := c.Storage(id).FirstIndex()
+			last, _ := c.Storage(id).LastIndex()
+			if last >= first {
+				ents, _ := c.Storage(id).Entries(first, last+1)
+				logs[id] = ents
+			}
 		}
 		return c.Stats(), logs
 	}
@@ -41,7 +46,7 @@ func TestDeterminism(t *testing.T) {
 			t.Fatalf("non-deterministic log len for node %d: %d vs %d", id, len(l1[id]), len(l2[id]))
 		}
 		for i := range l1[id] {
-			if l1[id][i].Term != l2[id][i].Term || !bytes.Equal(l1[id][i].Data, l2[id][i].Data) {
+			if l1[id][i].Index != l2[id][i].Index || l1[id][i].Term != l2[id][i].Term || !bytes.Equal(l1[id][i].Data, l2[id][i].Data) {
 				t.Fatalf("non-deterministic entry %d on node %d", i, id)
 			}
 		}
@@ -53,6 +58,7 @@ func TestPartitionAndHeal(t *testing.T) {
 	cfg.DropRate = 0
 	cfg.DuplicateRate = 0
 	cfg.MaxDelay = 1
+	cfg.CompactEvery = 0
 	c, err := NewCluster(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -63,17 +69,14 @@ func TestPartitionAndHeal(t *testing.T) {
 		t.Fatalf("no leader elected: lead=%d err=%v", lead, err)
 	}
 
-	// Isolate the leader in a minority partition of size 2.
 	other := raft.NodeID(1)
 	if other == lead {
 		other = 2
 	}
 	c.Partition([]raft.NodeID{lead, other})
 
-	// Propose to the old minority leader; it must NOT commit.
 	_ = c.Propose(lead, []byte("minority-cmd"))
 
-	// Let the majority elect a new leader and commit commands.
 	if err := c.RunTicks(80, false); err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +91,6 @@ func TestPartitionAndHeal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Heal partition and verify full cluster convergence.
 	c.HealAll()
 	st, _ := c.NodeStatus(newLead)
 	if err := c.WaitAllCommitted(st.CommitIndex, 100); err != nil {
@@ -101,6 +103,7 @@ func TestAsymmetricPartition(t *testing.T) {
 	cfg.DropRate = 0
 	cfg.DuplicateRate = 0
 	cfg.MaxDelay = 1
+	cfg.CompactEvery = 0
 	c, err := NewCluster(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -111,7 +114,6 @@ func TestAsymmetricPartition(t *testing.T) {
 		t.Fatalf("no leader: %v", err)
 	}
 
-	// Block only outbound traffic from leader to one follower (asymmetric).
 	target := raft.NodeID(1)
 	if target == lead {
 		target = 2
@@ -138,6 +140,7 @@ func TestCrashAndRestart(t *testing.T) {
 	cfg := DefaultConfig(303, 5)
 	cfg.DropRate = 0.02
 	cfg.MaxDelay = 2
+	cfg.CompactEvery = 0
 	c, err := NewCluster(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -154,7 +157,6 @@ func TestCrashAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Crash the leader and one follower.
 	c.Crash(lead)
 	other := raft.NodeID(1)
 	if other == lead {
@@ -162,7 +164,6 @@ func TestCrashAndRestart(t *testing.T) {
 	}
 	c.Crash(other)
 
-	// Remaining 3 nodes must elect a new leader and commit.
 	if err := c.RunTicks(100, false); err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +174,6 @@ func TestCrashAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Restart both crashed nodes and confirm catch-up.
 	if err := c.RestartAll(); err != nil {
 		t.Fatal(err)
 	}
@@ -181,6 +181,127 @@ func TestCrashAndRestart(t *testing.T) {
 	if err := c.WaitAllCommitted(st.CommitIndex, 150); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestSnapshotCatchUpForLaggingFollower(t *testing.T) {
+	cfg := DefaultConfig(505, 3)
+	cfg.DropRate = 0
+	cfg.DuplicateRate = 0
+	cfg.MinDelay = 1
+	cfg.MaxDelay = 1
+	cfg.CompactEvery = 10
+	c, err := NewCluster(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, lead, err := c.RunUntilLeader(100)
+	if err != nil || lead == 0 {
+		t.Fatalf("no initial leader: %v", err)
+	}
+
+	// Isolate one follower so it falls behind past the compaction point.
+	var laggard raft.NodeID
+	for _, id := range c.Peers() {
+		if id != lead {
+			laggard = id
+			break
+		}
+	}
+	c.Partition([]raft.NodeID{laggard})
+
+	// Commit 30 entries on the majority so leader compacts past index 20.
+	for i := range 30 {
+		if err := c.Propose(lead, []byte(fmt.Sprintf("kv-%d", i))); err != nil {
+			t.Fatalf("propose %d: %v", i, err)
+		}
+		if err := c.RunTicks(3, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	leadSt, _ := c.NodeStatus(lead)
+	if leadSt.SnapshotIndex < 20 {
+		t.Fatalf("expected leader to have compacted >= 20, got SnapshotIndex=%d", leadSt.SnapshotIndex)
+	}
+
+	// Heal laggard; leader must catch it up via InstallSnapshot + tail AppendEntries.
+	c.HealAll()
+	if err := c.WaitAllCommitted(leadSt.CommitIndex, 150); err != nil {
+		t.Fatal(err)
+	}
+
+	stats := c.Stats()
+	if stats.SnapshotsSent == 0 || stats.SnapshotsInstalled == 0 {
+		t.Fatalf("expected snapshot catch-up, got SnapshotsSent=%d SnapshotsInstalled=%d",
+			stats.SnapshotsSent, stats.SnapshotsInstalled)
+	}
+	t.Logf("lagging follower %d caught up to index %d via snapshot (sent=%d installed=%d compactions=%d)",
+		laggard, leadSt.CommitIndex, stats.SnapshotsSent, stats.SnapshotsInstalled, stats.Compactions)
+}
+
+func TestCrashRecoveryOnRealDiskWAL(t *testing.T) {
+	cfg := DefaultConfig(606, 3)
+	cfg.DropRate = 0.02
+	cfg.DuplicateRate = 0.02
+	cfg.MinDelay = 0
+	cfg.MaxDelay = 2
+	cfg.CompactEvery = 10
+	cfg.UseDiskWAL = true
+	cfg.WALDir = t.TempDir()
+	cfg.WALSegmentSize = 512 // Small segments to exercise rotation + deletion
+	cfg.WALSync = true
+
+	c, err := NewCluster(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+
+	_, lead, err := c.RunUntilLeader(100)
+	if err != nil || lead == 0 {
+		t.Fatalf("no initial leader: %v", err)
+	}
+
+	// Propose 25 entries, triggering rotation + compaction on real WAL files.
+	for i := range 25 {
+		_ = c.ProposeToLeader([]byte(fmt.Sprintf("disk-val-%03d", i)))
+		if err := c.RunTicks(4, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Crash leader (closes its WAL on disk), keep committing on remaining 2 nodes.
+	oldLead := c.Leader()
+	c.Crash(oldLead)
+	if err := c.RunTicks(60, false); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 15 {
+		_ = c.ProposeToLeader([]byte(fmt.Sprintf("after-crash-%03d", i)))
+		if err := c.RunTicks(4, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Restart crashed node (reopens WAL + snapshot from disk) and verify full convergence.
+	if err := c.Restart(oldLead); err != nil {
+		t.Fatalf("Restart from disk WAL: %v", err)
+	}
+	lead = c.Leader()
+	if lead == 0 {
+		_, lead, err = c.RunUntilLeader(100)
+		if err != nil || lead == 0 {
+			t.Fatalf("no leader after disk restart: %v", err)
+		}
+	}
+	st, _ := c.NodeStatus(lead)
+	if err := c.WaitAllCommitted(st.CommitIndex, 150); err != nil {
+		t.Fatal(err)
+	}
+	stats := c.Stats()
+	t.Logf("real-disk WAL crash recovery passed: committed=%d compactions=%d snapshotsInstalled=%d",
+		st.CommitIndex, stats.Compactions, stats.SnapshotsInstalled)
 }
 
 func TestPreVoteClusterNoDisruption(t *testing.T) {
@@ -191,6 +312,7 @@ func TestPreVoteClusterNoDisruption(t *testing.T) {
 		cfg.DuplicateRate = 0
 		cfg.MinDelay = 1
 		cfg.MaxDelay = 1
+		cfg.CompactEvery = 0
 		c, err := NewCluster(cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -199,7 +321,6 @@ func TestPreVoteClusterNoDisruption(t *testing.T) {
 		if err != nil || lead == 0 {
 			t.Fatalf("no initial leader: %v", err)
 		}
-		// Pick a follower to isolate.
 		var isolated raft.NodeID
 		for _, id := range c.Peers() {
 			if id != lead {
@@ -210,13 +331,11 @@ func TestPreVoteClusterNoDisruption(t *testing.T) {
 		stBefore, _ := c.NodeStatus(lead)
 		termBefore = stBefore.Term
 
-		// Partition the follower and let it time out repeatedly.
 		c.Partition([]raft.NodeID{isolated})
 		if err := c.RunTicks(80, false); err != nil {
 			t.Fatal(err)
 		}
 
-		// Rejoin the isolated follower.
 		c.HealAll()
 		if err := c.RunTicks(40, false); err != nil {
 			t.Fatal(err)
@@ -244,35 +363,44 @@ func TestSafetyAndLivenessManySeeds(t *testing.T) {
 		numSeeds = 100
 	}
 
-	totalSteps := 0
+	var (
+		totalSteps          int
+		totalCompactions    int
+		totalSnapshotsSent  int
+		totalSnapshotsInst  int
+		totalUnsyncedLosses int
+	)
+
 	for seed := int64(1); seed <= int64(numSeeds); seed++ {
 		numNodes := 3
 		if seed%2 == 0 {
 			numNodes = 5
 		}
 		cfg := DefaultConfig(seed, numNodes)
-		// Test both PreVote=true (majority of seeds) and PreVote=false (20% of seeds).
 		if seed%5 == 0 {
 			cfg.PreVote = false
 		}
+		// Aggressive compaction every 8 entries to stress InstallSnapshot catch-up.
+		cfg.CompactEvery = 8
 
 		c, err := NewCluster(cfg)
 		if err != nil {
 			t.Fatalf("seed=%d NewCluster: %v", seed, err)
 		}
 
-		// Phase 1: Fault-injected chaos with proposals.
+		// Phase 1: Fault-injected chaos (partitions, drops, dupes, crashes,
+		// unsynced-write losses, compaction) with frequent proposals.
 		for step := range 120 {
 			if err := c.Step(true); err != nil {
 				t.Fatalf("FAIL seed=%d (nodes=%d preVote=%v) during chaos tick=%d: %v",
 					seed, numNodes, cfg.PreVote, step, err)
 			}
-			if step%8 == 0 {
+			if step%4 == 0 {
 				_ = c.ProposeToLeader([]byte(fmt.Sprintf("s%d-k%d", seed, step)))
 			}
 		}
 
-		// Phase 2: Heal all partitions, restart crashed nodes, disable drops,
+		// Phase 2: Heal all partitions, restart crashed nodes, disable drops/unsynced loss,
 		// and verify Liveness (leader election + new commit + full convergence).
 		c.HealAll()
 		if err := c.RestartAll(); err != nil {
@@ -280,8 +408,8 @@ func TestSafetyAndLivenessManySeeds(t *testing.T) {
 		}
 		c.cfg.DropRate = 0
 		c.cfg.DuplicateRate = 0
+		c.cfg.LoseUnsyncedProb = 0
 
-		// Allow any stale partitioned leaders to discover higher terms and step down.
 		if err := c.RunTicks(3*cfg.ElectionTick, false); err != nil {
 			t.Fatalf("FAIL seed=%d during heal stabilization: %v", seed, err)
 		}
@@ -301,7 +429,7 @@ func TestSafetyAndLivenessManySeeds(t *testing.T) {
 			}
 			st, _ := c.NodeStatus(lead)
 			targetIdx := st.LastIndex
-			if err := c.WaitAllCommitted(targetIdx, 100); err == nil {
+			if err := c.WaitAllCommitted(targetIdx, 150); err == nil {
 				committedFinal = true
 				break
 			}
@@ -310,10 +438,21 @@ func TestSafetyAndLivenessManySeeds(t *testing.T) {
 			t.Fatalf("FAIL seed=%d Liveness violated: unable to commit and replicate a final entry after heal", seed)
 		}
 
-		totalSteps += c.Stats().Steps
+		st := c.Stats()
+		totalSteps += st.Steps
+		totalCompactions += st.Compactions
+		totalSnapshotsSent += st.SnapshotsSent
+		totalSnapshotsInst += st.SnapshotsInstalled
+		totalUnsyncedLosses += st.UnsyncedLosses
 	}
 
-	t.Logf("verified %d seeds (%d total Raft steps) with 0 invariant violations", numSeeds, totalSteps)
+	if totalCompactions == 0 || totalSnapshotsInst == 0 || totalUnsyncedLosses == 0 {
+		t.Fatalf("fault coverage too low: compactions=%d snapshotsInstalled=%d unsyncedLosses=%d",
+			totalCompactions, totalSnapshotsInst, totalUnsyncedLosses)
+	}
+
+	t.Logf("verified %d seeds (%d Raft steps, %d compactions, %d snapshots sent, %d installed, %d unsynced-write crashes) with 0 invariant violations",
+		numSeeds, totalSteps, totalCompactions, totalSnapshotsSent, totalSnapshotsInst, totalUnsyncedLosses)
 }
 
 func TestMeasureElectionAndThroughput(t *testing.T) {
@@ -321,7 +460,6 @@ func TestMeasureElectionAndThroughput(t *testing.T) {
 		t.Skip("skipping measurement summary in -short mode")
 	}
 
-	// 1. Election time distribution across 500 seeds for 3-node and 5-node clusters.
 	for _, numNodes := range []int{3, 5} {
 		ticks := make([]int, 0, 500)
 		for seed := int64(1); seed <= 500; seed++ {
@@ -330,6 +468,7 @@ func TestMeasureElectionAndThroughput(t *testing.T) {
 			cfg.DuplicateRate = 0
 			cfg.MinDelay = 1
 			cfg.MaxDelay = 1
+			cfg.CompactEvery = 0
 			c, err := NewCluster(cfg)
 			if err != nil {
 				t.Fatal(err)
@@ -349,13 +488,13 @@ func TestMeasureElectionAndThroughput(t *testing.T) {
 			numNodes, p50, p95, p99, maxV)
 	}
 
-	// 2. Committed-entry throughput in the 3-node in-memory simulator (no faults).
 	cfg := DefaultConfig(9999, 3)
 	cfg.DisableInvariantChecks = true
 	cfg.DropRate = 0
 	cfg.DuplicateRate = 0
 	cfg.MinDelay = 0
 	cfg.MaxDelay = 0
+	cfg.CompactEvery = 0
 	c, err := NewCluster(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -366,7 +505,7 @@ func TestMeasureElectionAndThroughput(t *testing.T) {
 	}
 
 	const batchSize = 50
-	const batches = 200 // 10,000 entries
+	const batches = 200
 	payload := []byte("put:key=value")
 	start := time.Now()
 	for range batches {
@@ -396,6 +535,7 @@ func BenchmarkSimCommitThroughput(b *testing.B) {
 	cfg.DuplicateRate = 0
 	cfg.MinDelay = 0
 	cfg.MaxDelay = 0
+	cfg.CompactEvery = 0
 	c, err := NewCluster(cfg)
 	if err != nil {
 		b.Fatal(err)
