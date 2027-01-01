@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/anishathalye/porcupine v1.3.1
 	google.golang.org/grpc v1.71.0
-	google.golang.org/protobuf v1.36.5
+	google.golang.org/protobuf v1.36.12
 )
 
 require (
