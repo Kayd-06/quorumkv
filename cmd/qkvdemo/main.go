@@ -149,6 +149,8 @@ func (b *demoBackend) Snapshot() ui.ClusterSnapshot {
 					ns.Learners = sv.Learners
 					ns.OpsTotal = sv.OpsTotal
 					ns.LogEntries = sv.LogEntries
+					ns.SnapshotIndex = sv.SnapshotIndex
+					ns.FirstIndex = sv.FirstIndex
 					totalOps += sv.OpsTotal
 				}
 				_ = resp.Body.Close()

@@ -45,18 +45,20 @@ func (b *SingleNodeBackend) Snapshot() ClusterSnapshot {
 	return ClusterSnapshot{
 		DemoFaults: b.demoFaults,
 		Nodes: []NodeSnapshot{{
-			ID:           st.NodeID,
-			Alive:        true,
-			Role:         st.Role,
-			Term:         st.Term,
-			LeaderID:     st.LeaderID,
-			CommitIndex:  st.CommitIndex,
-			AppliedIndex: st.AppliedIndex,
-			LastIndex:    st.LastIndex,
-			Voters:       st.Voters,
-			Learners:     st.Learners,
-			OpsTotal:     st.OpsTotal,
-			LogEntries:   st.LogEntries,
+			ID:            st.NodeID,
+			Alive:         true,
+			Role:          st.Role,
+			Term:          st.Term,
+			LeaderID:      st.LeaderID,
+			CommitIndex:   st.CommitIndex,
+			AppliedIndex:  st.AppliedIndex,
+			LastIndex:     st.LastIndex,
+			Voters:        st.Voters,
+			Learners:      st.Learners,
+			OpsTotal:      st.OpsTotal,
+			LogEntries:    st.LogEntries,
+			SnapshotIndex: st.SnapshotIndex,
+			FirstIndex:    st.FirstIndex,
 		}},
 		Throughput: tput,
 		Timestamp:  now.UnixMilli(),
@@ -99,11 +101,11 @@ func (b *SingleNodeBackend) TransferLeader(targetID uint64) error {
 
 var errSingleNodeUnsupported = errors.New("multi-node fault control requires qkvdemo")
 
-func (b *SingleNodeBackend) KillNode(uint64) error        { return errSingleNodeUnsupported }
-func (b *SingleNodeBackend) RestartNode(uint64) error     { return errSingleNodeUnsupported }
+func (b *SingleNodeBackend) KillNode(uint64) error                 { return errSingleNodeUnsupported }
+func (b *SingleNodeBackend) RestartNode(uint64) error              { return errSingleNodeUnsupported }
 func (b *SingleNodeBackend) SetLinkCut(uint64, uint64, bool) error { return errSingleNodeUnsupported }
-func (b *SingleNodeBackend) HealAll() error               { return errSingleNodeUnsupported }
-func (b *SingleNodeBackend) PartitionMajority() error     { return errSingleNodeUnsupported }
-func (b *SingleNodeBackend) IsolateLeader() error         { return errSingleNodeUnsupported }
-func (b *SingleNodeBackend) AddMember(uint64) error       { return errSingleNodeUnsupported }
-func (b *SingleNodeBackend) RemoveMember(uint64) error    { return errSingleNodeUnsupported }
+func (b *SingleNodeBackend) HealAll() error                        { return errSingleNodeUnsupported }
+func (b *SingleNodeBackend) PartitionMajority() error              { return errSingleNodeUnsupported }
+func (b *SingleNodeBackend) IsolateLeader() error                  { return errSingleNodeUnsupported }
+func (b *SingleNodeBackend) AddMember(uint64) error                { return errSingleNodeUnsupported }
+func (b *SingleNodeBackend) RemoveMember(uint64) error             { return errSingleNodeUnsupported }

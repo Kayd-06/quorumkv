@@ -15,28 +15,30 @@ var staticFS embed.FS
 
 // ClusterSnapshot is the JSON payload returned by GET /api/cluster.
 type ClusterSnapshot struct {
-	DemoFaults bool                   `json:"demo_faults"`
-	Nodes      []NodeSnapshot         `json:"nodes"`
-	CutLinks   []LinkPair             `json:"cut_links"`
-	Keys       []KVEntry              `json:"keys"`
-	Throughput float64                `json:"throughput_ops_sec"`
-	Timestamp  int64                  `json:"timestamp_ms"`
+	DemoFaults bool           `json:"demo_faults"`
+	Nodes      []NodeSnapshot `json:"nodes"`
+	CutLinks   []LinkPair     `json:"cut_links"`
+	Keys       []KVEntry      `json:"keys"`
+	Throughput float64        `json:"throughput_ops_sec"`
+	Timestamp  int64          `json:"timestamp_ms"`
 }
 
 // NodeSnapshot combines a node's liveness with its latest Raft state view.
 type NodeSnapshot struct {
-	ID           uint64                `json:"id"`
-	Alive        bool                  `json:"alive"`
-	Role         string                `json:"role"`
-	Term         uint64                `json:"term"`
-	LeaderID     uint64                `json:"leader_id"`
-	CommitIndex  uint64                `json:"commit_index"`
-	AppliedIndex uint64                `json:"applied_index"`
-	LastIndex    uint64                `json:"last_index"`
-	Voters       []uint64              `json:"voters"`
-	Learners     []uint64              `json:"learners"`
-	OpsTotal     int64                 `json:"ops_total"`
-	LogEntries   []server.LogEntryView `json:"log_entries"`
+	ID            uint64                `json:"id"`
+	Alive         bool                  `json:"alive"`
+	Role          string                `json:"role"`
+	Term          uint64                `json:"term"`
+	LeaderID      uint64                `json:"leader_id"`
+	CommitIndex   uint64                `json:"commit_index"`
+	AppliedIndex  uint64                `json:"applied_index"`
+	LastIndex     uint64                `json:"last_index"`
+	Voters        []uint64              `json:"voters"`
+	Learners      []uint64              `json:"learners"`
+	OpsTotal      int64                 `json:"ops_total"`
+	LogEntries    []server.LogEntryView `json:"log_entries"`
+	SnapshotIndex uint64                `json:"snapshot_index"`
+	FirstIndex    uint64                `json:"first_index"`
 }
 
 // LinkPair identifies an undirected link between two node IDs.

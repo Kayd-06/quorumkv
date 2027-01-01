@@ -49,6 +49,10 @@ type NodeStateView struct {
 	Learners     []uint64       `json:"learners"`
 	OpsTotal     int64          `json:"ops_total"`
 	LogEntries   []LogEntryView `json:"log_entries"`
+	// SnapshotIndex is the last index compacted into a snapshot (0 if none).
+	SnapshotIndex uint64 `json:"snapshot_index"`
+	// FirstIndex is the first log index still present in the log (SnapshotIndex + 1).
+	FirstIndex uint64 `json:"first_index"`
 }
 
 type eventBroker struct {
@@ -95,8 +99,8 @@ func summarizeEntry(e raft.Entry) (string, string) {
 			switch cmd.Op {
 			case kv.OpPut:
 				val := string(cmd.Value)
-				if len(val) > 14 {
-					val = val[:14] + "..."
+				if len(val) > 96 {
+					val = val[:96] + "…"
 				}
 				return "normal", fmt.Sprintf("PUT %s=%s", cmd.Key, val)
 			case kv.OpDelete:
@@ -187,25 +191,70 @@ func (s *Server) NodeState() NodeStateView {
 		learners[i] = uint64(id)
 	}
 
-	s.logCacheMu.Lock()
-	entries := make([]LogEntryView, len(s.logCache))
-	copy(entries, s.logCache)
-	s.logCacheMu.Unlock()
+	entries, snapIdx, firstIdx := s.recentLogViews(st.CommitIndex)
 
 	opsTotal := s.reqPutTotal.Load() + s.reqGetTotal.Load() + s.reqDelTotal.Load() + s.reqCASTotal.Load() + s.reqScanTotal.Load()
 	return NodeStateView{
-		NodeID:       uint64(s.cfg.ID),
-		Role:         st.Role.String(),
-		Term:         st.Term,
-		LeaderID:     uint64(st.Lead),
-		CommitIndex:  st.CommitIndex,
-		AppliedIndex: st.CommitIndex,
-		LastIndex:    st.LastIndex,
-		Voters:       voters,
-		Learners:     learners,
-		OpsTotal:     opsTotal,
-		LogEntries:   entries,
+		NodeID:        uint64(s.cfg.ID),
+		Role:          st.Role.String(),
+		Term:          st.Term,
+		LeaderID:      uint64(st.Lead),
+		CommitIndex:   st.CommitIndex,
+		AppliedIndex:  st.CommitIndex,
+		LastIndex:     st.LastIndex,
+		Voters:        voters,
+		Learners:      learners,
+		OpsTotal:      opsTotal,
+		LogEntries:    entries,
+		SnapshotIndex: snapIdx,
+		FirstIndex:    firstIdx,
 	}
+}
+
+// recentLogViews reads the node's persisted Raft log directly from storage so
+// the view is correct after a process restart (when nothing has been appended
+// since boot) and after log compaction. It returns up to the most recent 36
+// entries still present in the log, the snapshot index, and the first index
+// still available in the log.
+func (s *Server) recentLogViews(commitIdx uint64) ([]LogEntryView, uint64, uint64) {
+	if s.walStore == nil {
+		return []LogEntryView{}, 0, 0
+	}
+	var snapIdx uint64
+	if snap, err := s.walStore.Snapshot(); err == nil {
+		snapIdx = snap.Metadata.Index
+	}
+	first, err1 := s.walStore.FirstIndex()
+	last, err2 := s.walStore.LastIndex()
+	if err1 != nil || err2 != nil {
+		return []LogEntryView{}, snapIdx, snapIdx + 1
+	}
+	lo := first
+	if last >= 36 && last-35 > lo {
+		lo = last - 35
+	}
+	out := []LogEntryView{}
+	if last < lo {
+		return out, snapIdx, first
+	}
+	raw, err := s.walStore.Entries(lo, last+1)
+	if err != nil {
+		return out, snapIdx, first
+	}
+	for _, e := range raw {
+		if e.Index == 0 {
+			continue
+		}
+		typ, summary := summarizeEntry(e)
+		out = append(out, LogEntryView{
+			Index:     e.Index,
+			Term:      e.Term,
+			Type:      typ,
+			Committed: e.Index <= commitIdx,
+			Summary:   summary,
+		})
+	}
+	return out, snapIdx, first
 }
 
 // SubscribeEvents subscribes to real-time Raft events from this server.
