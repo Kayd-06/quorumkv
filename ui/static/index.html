@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>quorumkv — Live Raft Cluster</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27%3E%3Crect width=%2716%27 height=%2716%27 rx=%273%27 fill=%27%231f1a16%27/%3E%3Ccircle cx=%278%27 cy=%278%27 r=%274%27 fill=%27%23e8792b%27/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <!-- Full-bleed 3D hero viewport -->
+  <div id="stage" class="stage">
+    <div id="scene-host" class="scene-host"></div>
+    <svg id="fallback-svg" class="fallback-svg hidden" viewBox="-260 -210 520 420" aria-label="2D Cluster Topology Fallback"></svg>
+  </div>
+  <div id="node-labels" class="node-labels" aria-hidden="true"></div>
+
+  <!-- Minimal top status pill -->
+  <header class="top-hud">
+    <div class="status-pill" id="status-pill">
+      <span class="brand-word">quorumkv</span>
+      <span class="sep"></span>
+      <span class="live-dot" id="sse-led" title="Live event stream"></span>
+      <span class="stat"><span class="stat-label">Term</span> <strong class="mono" id="m-term">1</strong></span>
+      <span class="sep"></span>
+      <span class="stat"><span class="stat-label">Leader</span> <strong class="mono accent" id="m-leader">—</strong></span>
+      <span class="stale-note hidden" id="m-stale"></span>
+      <span class="sep hide-sm"></span>
+      <span class="stat hide-sm"><span class="stat-label">Commit</span> <strong class="mono" id="m-commit">0</strong></span>
+      <span class="sep hide-sm"></span>
+      <span class="stat hide-sm"><span class="stat-label">Throughput</span> <strong class="mono" id="m-tput">0.0/s</strong></span>
+    </div>
+
+    <div class="top-right">
+      <button class="pill-btn hidden" id="btn-skip-intro">Skip to cluster →</button>
+      <span class="mode-chip" id="fault-badge">Read-only</span>
+    </div>
+  </header>
+
+  <!-- Scroll-driven 4-chapter editorial intro (hands off smoothly to #cluster) -->
+  <div id="intro-overlay" class="intro-overlay">
+    <div class="intro-track" id="intro-track">
+      <section class="chapter" data-chapter="0">
+        <span class="chapter-num">01 / 04 · Consensus</span>
+        <h1>Consensus, <em>made tangible.</em></h1>
+        <p>Five real <code>quorumkv</code> processes are running behind this page right now. Each glass-and-titanium monolith is an independent Raft node; the warm copper core marks the elected leader coordinating the cluster.</p>
+        <div class="chapter-actions">
+          <button class="primary-btn" id="btn-start-scroll">Scroll to explore ↓</button>
+          <button class="subtle-btn" id="btn-enter-now">Enter live cluster</button>
+        </div>
+      </section>
+
+      <section class="chapter" data-chapter="1">
+        <span class="chapter-num">02 / 04 · Replication</span>
+        <h1>Replicated <em>before commit.</em></h1>
+        <p>Every write flows from the leader as a live <code>AppendEntries</code> pulse. Only once a majority quorum persists the entry to its write-ahead log does the commit wave sweep across the ring and apply to the key-value state machine.</p>
+      </section>
+
+      <section class="chapter" data-chapter="2">
+        <span class="chapter-num">03 / 04 · Fault Tolerance</span>
+        <h1>Faults happen. <em>Safety holds.</em></h1>
+        <p>Click any link in the ring to physically sever it, or kill a node outright. A majority side keeps committing writes while an isolated minority triggers candidate ripples without ever diverging from the committed log.</p>
+      </section>
+
+      <section class="chapter" data-chapter="3">
+        <span class="chapter-num">04 / 04 · Linearizability</span>
+        <h1>Verified with <em>Porcupine.</em></h1>
+        <p>Default <code>ReadIndex</code> reads confirm leadership with a quorum heartbeat before returning — verified strictly linearizable across 21,000+ real fault-injected operations. Ready to drive the cluster yourself?</p>
+        <div class="chapter-actions">
+          <button class="primary-btn" id="btn-enter-cluster">Open interactive cluster →</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Hover tooltip card for 3D monoliths and links -->
+  <div id="hover-tip" class="hover-tip hidden"></div>
+
+  <!-- Subtle legend (bottom-left, cluster mode only) -->
+  <div id="scene-legend" class="scene-legend hidden">
+    <span><i class="swatch copper"></i>AppendEntries</span>
+    <span><i class="swatch teal"></i>Election Vote</span>
+    <span><i class="swatch jade"></i>Snapshot / Commit</span>
+    <span><i class="swatch vermilion"></i>Partitioned</span>
+  </div>
+
+  <!-- Per-node state on tall phones -->
+  <section id="mobile-summary" class="mobile-summary hidden" aria-label="Node status">
+    <div class="mobile-summary-head">
+      <strong>Nodes</strong>
+      <span>Commit <b class="mono" id="mobile-commit">0</b><span class="mobile-gap">Throughput <b class="mono" id="mobile-tput">0.0/s</b></span></span>
+    </div>
+    <div class="mobile-summary-nodes" id="mobile-summary-nodes"></div>
+  </section>
+
+  <!-- Floating bottom control dock -->
+  <nav id="control-dock" class="control-dock hidden" aria-label="Cluster controls">
+    <div class="dock-group">
+      <button class="dock-btn fault-only" id="btn-maj-split" title="Partition [1,2,3] from [4,5]">Split 3|2</button>
+      <button class="dock-btn fault-only" id="btn-isolate-leader" title="Isolate current leader">Isolate Leader</button>
+      <button class="dock-btn fault-only" id="btn-heal-all" title="Heal all partitions (H)">Heal</button>
+    </div>
+    <span class="dock-sep"></span>
+    <div class="dock-group" id="drawer-tabs">
+      <button class="dock-tab" data-tab="node">Node</button>
+      <button class="dock-tab" data-tab="links">Links</button>
+      <button class="dock-tab" data-tab="data">Data</button>
+      <button class="dock-tab" data-tab="log">Log</button>
+      <button class="dock-tab" data-tab="events">Events</button>
+    </div>
+    <span class="dock-sep hide-sm"></span>
+    <div class="dock-group hide-sm">
+      <button class="dock-icon" id="btn-tour" title="Replay intro tour">Tour</button>
+      <button class="dock-icon" id="btn-reduced-motion" title="Toggle reduced motion (M)">Motion</button>
+      <button class="dock-icon" id="btn-reset-cam" title="Reset camera (R)">Reset</button>
+      <button class="dock-icon" id="btn-shortcuts" title="Keyboard shortcuts (?)">?</button>
+    </div>
+  </nav>
+
+  <!-- Single collapsible right drawer -->
+  <aside id="side-drawer" class="side-drawer closed" aria-label="Inspector drawer">
+    <div class="drawer-header">
+      <h2 id="drawer-title">Node</h2>
+      <button class="close-btn" id="btn-close-drawer" aria-label="Close drawer">×</button>
+    </div>
+
+    <!-- Tab: Node -->
+    <div class="tab-pane" data-pane="node">
+      <div class="node-selector" id="node-pills"></div>
+      <div class="kv-stats">
+        <div class="stat-box"><span>Status</span><strong id="ins-id">—</strong></div>
+        <div class="stat-box"><span>Role</span><strong id="ins-role">—</strong></div>
+        <div class="stat-box"><span>Term</span><strong class="mono" id="ins-term">—</strong></div>
+        <div class="stat-box"><span>Commit / Last</span><strong class="mono" id="ins-idx">—</strong></div>
+      </div>
+      <div class="action-stack">
+        <button class="drawer-btn danger fault-only" id="btn-kill">Kill process (SIGKILL)</button>
+        <button class="drawer-btn jade fault-only" id="btn-restart">Restart process</button>
+        <button class="drawer-btn copper fault-only" id="btn-transfer">Transfer leadership here</button>
+      </div>
+      <div class="divider"></div>
+      <p class="section-note">Membership (Raft §4.1)</p>
+      <div class="action-row">
+        <button class="drawer-btn fault-only" id="btn-add-6">Add Node 6</button>
+        <button class="drawer-btn danger fault-only" id="btn-rem-6">Remove Node 6</button>
+      </div>
+    </div>
+
+    <!-- Tab: Links -->
+    <div class="tab-pane hidden" data-pane="links">
+      <p class="section-note">Click any link here or directly in the 3D ring to sever or re-knit it.</p>
+      <div id="link-matrix" class="link-matrix"></div>
+      <div class="action-row" style="margin-top:12px">
+        <button class="drawer-btn fault-only" id="btn-drawer-split">Split 3 | 2</button>
+        <button class="drawer-btn jade fault-only" id="btn-drawer-heal">Heal all</button>
+      </div>
+    </div>
+
+    <!-- Tab: Data -->
+    <div class="tab-pane hidden" data-pane="data">
+      <form id="kv-form" class="kv-form">
+        <input type="text" id="kv-key" placeholder="Key (e.g. region)" autocomplete="off" required />
+        <input type="text" id="kv-val" placeholder="Value" autocomplete="off" required />
+        <button type="submit" class="drawer-btn copper">Write key</button>
+      </form>
+      <div class="section-row">
+        <span class="section-note">Committed keys</span>
+        <span class="mono muted" id="kv-count">0</span>
+      </div>
+      <div class="kv-list" id="kv-list"></div>
+    </div>
+
+    <!-- Tab: Log -->
+    <div class="tab-pane hidden" data-pane="log">
+      <p class="section-note">Jade edge: committed. Copper edge: not yet committed. Hover a row to expand it.</p>
+      <div id="log-rows" class="log-rows"></div>
+    </div>
+
+    <!-- Tab: Events -->
+    <div class="tab-pane hidden" data-pane="events">
+      <div class="filter-pills" id="filter-bar">
+        <button class="fpill active" data-filter="all">All</button>
+        <button class="fpill" data-filter="append">Append</button>
+        <button class="fpill" data-filter="vote">Votes</button>
+        <button class="fpill" data-filter="snap">Snapshot</button>
+        <button class="fpill" data-filter="fault">Faults</button>
+      </div>
+      <div id="timeline-list" class="timeline-list"></div>
+    </div>
+  </aside>
+
+  <!-- Keyboard shortcuts modal -->
+  <div id="shortcuts-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="drawer-header">
+        <h2>Keyboard shortcuts</h2>
+        <button class="close-btn" id="btn-close-modal">×</button>
+      </div>
+      <div class="shortcut-grid">
+        <kbd>1 – 5</kbd><span>Focus camera on Node 1–5</span>
+        <kbd>R</kbd><span>Reset camera view</span>
+        <kbd>D</kbd><span>Toggle inspector drawer</span>
+        <kbd>H</kbd><span>Heal all network partitions</span>
+        <kbd>M</kbd><span>Toggle reduced motion</span>
+        <kbd>Esc</kbd><span>Close drawer or clear focus</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -24,6 +24,8 @@ func (s *Server) httpHandler() http.Handler {
 	mux.HandleFunc("/v1/scan", s.handleHTTPScan)
 	mux.HandleFunc("/v1/cas/", s.handleHTTPCAS)
 	mux.HandleFunc("/v1/kv/", s.handleHTTPKV)
+	mux.HandleFunc("/debug/raft-state", s.handleDebugRaftState)
+	mux.HandleFunc("/debug/raft-events", s.handleDebugRaftEvents)
 	return mux
 }
 

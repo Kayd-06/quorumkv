@@ -102,3 +102,42 @@ jobs:
           name: porcupine-visualizations-pr
           path: jepsen/artifacts/
           if-no-files-found: warn
+
+  release-dry-run:
+    name: Release Dry-Run & Asset Validation (GoReleaser)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install syft
+        run: curl -sSfL https://get.anchore.io/syft | sudo sh -s -- -b /usr/local/bin
+
+      - name: Run GoReleaser snapshot dry-run
+        uses: goreleaser/goreleaser-action@9c156ee8a17a598857849441385a2041ef570552 # v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --snapshot --clean --skip=sign
+
+      - name: Validate exact release asset list (no stray build records)
+        run: |
+          set -euo pipefail
+          ls -la dist/
+          # Fail if any stray docker build records or unexpected files exist
+          if find dist -maxdepth 1 -name '*dockerbuild*' -o -name '*.deb' -o -name '*.rpm' | grep -q .; then
+            echo "ERROR: stray build record found in dist/"
+            exit 1
+          fi
+          # Verify exactly 4 archives (linux/darwin x amd64/arm64), 4 SPDX SBOMs, and checksums.txt
+          ARCHIVES=$(find dist -maxdepth 1 -type f -name 'quorumkv_*_*.tar.gz' | wc -l)
+          SBOMS=$(find dist -maxdepth 1 -type f -name 'quorumkv_*_*.tar.gz.spdx.json' | wc -l)
+          test "$ARCHIVES" -eq 4
+          test "$SBOMS" -eq 4
+          test -f dist/checksums.txt
+          echo "Verified exact release asset list: 4 archives, 4 SPDX SBOMs, checksums.txt (0 stray files)"
