@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   lint:
-    name: Build & Lint
+    name: Build, Lint & Proto Drift
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -21,6 +21,17 @@ jobs:
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
+
+      - name: Check protobuf codegen drift
+        run: |
+          PROTOC_VER=29.3
+          curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VER}/protoc-${PROTOC_VER}-linux-x86_64.zip" -o /tmp/protoc.zip
+          unzip -qo /tmp/protoc.zip -d /tmp/protoc
+          export PATH="/tmp/protoc/bin:$(go env GOPATH)/bin:$PATH"
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.5
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+          ./scripts/gen-proto.sh
+          git diff --exit-code proto/
 
       - name: Build
         run: go build ./...
@@ -34,7 +45,7 @@ jobs:
           staticcheck ./...
 
   unit-tests:
-    name: Unit Tests (race)
+    name: Unit & Integration Tests (race)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -45,11 +56,14 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run raft unit tests with race detector
-        run: go test -race -v ./raft/... ./wal/...
+      - name: Run unit tests with race detector
+        run: go test -race -v ./raft/... ./wal/... ./kv/... ./client/...
+
+      - name: Run multi-process integration tests with race detector
+        run: go test -race -short -v -timeout 5m ./server/...
 
   sim-tests:
-    name: Deterministic Simulation (1,200 seeds, race)
+    name: Deterministic Simulation (1,200 seeds + KV sim, race)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

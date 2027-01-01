@@ -1,0 +1,179 @@
+syntax = "proto3";
+
+package quorumkv.v1;
+
+option go_package = "github.com/Kayd-06/quorumkv/proto;proto";
+
+// RaftTransport carries node-to-node Raft consensus RPCs over gRPC.
+service RaftTransport {
+  rpc Send(SendRequest) returns (SendResponse);
+}
+
+message SendRequest {
+  repeated RaftMessage messages = 1;
+}
+
+message SendResponse {}
+
+enum RaftMessageType {
+  RAFT_MESSAGE_TYPE_PRE_VOTE = 0;
+  RAFT_MESSAGE_TYPE_PRE_VOTE_RESP = 1;
+  RAFT_MESSAGE_TYPE_REQUEST_VOTE = 2;
+  RAFT_MESSAGE_TYPE_REQUEST_VOTE_RESP = 3;
+  RAFT_MESSAGE_TYPE_APPEND_ENTRIES = 4;
+  RAFT_MESSAGE_TYPE_APPEND_ENTRIES_RESP = 5;
+  RAFT_MESSAGE_TYPE_INSTALL_SNAPSHOT = 6;
+  RAFT_MESSAGE_TYPE_INSTALL_SNAPSHOT_RESP = 7;
+}
+
+enum RaftEntryType {
+  RAFT_ENTRY_TYPE_NORMAL = 0;
+  RAFT_ENTRY_TYPE_NOOP = 1;
+}
+
+message RaftEntry {
+  uint64 term = 1;
+  uint64 index = 2;
+  RaftEntryType type = 3;
+  bytes data = 4;
+}
+
+message RaftSnapshotMetadata {
+  uint64 index = 1;
+  uint64 term = 2;
+  repeated uint64 voters = 3;
+}
+
+message RaftSnapshot {
+  RaftSnapshotMetadata metadata = 1;
+  bytes data = 2;
+}
+
+message RaftMessage {
+  RaftMessageType type = 1;
+  uint64 from = 2;
+  uint64 to = 3;
+  uint64 term = 4;
+  uint64 log_term = 5;
+  uint64 log_index = 6;
+  uint64 leader_commit = 7;
+  repeated RaftEntry entries = 8;
+  RaftSnapshot snapshot = 9;
+  bool granted = 10;
+  bool success = 11;
+  uint64 match_index = 12;
+  uint64 conflict_term = 13;
+  uint64 conflict_index = 14;
+  uint64 read_req_id = 15;
+}
+
+// KV is the client-facing key-value service.
+service KV {
+  rpc Put(PutRequest) returns (PutResponse);
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+  rpc CompareAndSwap(CASRequest) returns (CASResponse);
+  rpc Scan(ScanRequest) returns (ScanResponse);
+  rpc Status(StatusRequest) returns (StatusResponse);
+}
+
+message LeaderHint {
+  uint64 leader_id = 1;
+  string leader_addr = 2;
+}
+
+message PutRequest {
+  string key = 1;
+  bytes value = 2;
+  uint64 client_id = 3;
+  uint64 seq_num = 4;
+}
+
+message PutResponse {
+  bool not_leader = 1;
+  LeaderHint leader_hint = 2;
+  bool duplicate = 3;
+}
+
+message GetRequest {
+  string key = 1;
+  // Opt-in stale/serializable read served directly from the local state machine.
+  bool stale = 2;
+}
+
+message GetResponse {
+  bool found = 1;
+  bytes value = 2;
+  bool not_leader = 3;
+  LeaderHint leader_hint = 4;
+}
+
+message DeleteRequest {
+  string key = 1;
+  uint64 client_id = 2;
+  uint64 seq_num = 3;
+}
+
+message DeleteResponse {
+  bool deleted = 1;
+  bool not_leader = 2;
+  LeaderHint leader_hint = 3;
+  bool duplicate = 4;
+}
+
+message CASRequest {
+  string key = 1;
+  bool expected_exists = 2;
+  bytes expected_value = 3;
+  bytes new_value = 4;
+  uint64 client_id = 5;
+  uint64 seq_num = 6;
+}
+
+message CASResponse {
+  bool swapped = 1;
+  bool current_exists = 2;
+  bytes current_value = 3;
+  bool not_leader = 4;
+  LeaderHint leader_hint = 5;
+  bool duplicate = 6;
+}
+
+message ScanRequest {
+  string prefix = 1;
+  string start_key = 2;
+  string end_key = 3;
+  uint32 limit = 4;
+  bool stale = 5;
+}
+
+message KeyValue {
+  string key = 1;
+  bytes value = 2;
+}
+
+message ScanResponse {
+  repeated KeyValue items = 1;
+  bool not_leader = 2;
+  LeaderHint leader_hint = 3;
+}
+
+message StatusRequest {}
+
+message PeerInfo {
+  uint64 id = 1;
+  string addr = 2;
+}
+
+message StatusResponse {
+  uint64 node_id = 1;
+  string role = 2;
+  uint64 term = 3;
+  uint64 leader_id = 4;
+  string leader_addr = 5;
+  uint64 commit_index = 6;
+  uint64 last_applied = 7;
+  uint64 snapshot_index = 8;
+  uint64 last_index = 9;
+  repeated PeerInfo peers = 10;
+}

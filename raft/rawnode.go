@@ -51,6 +51,22 @@ func (rn *RawNode) Propose(data []byte) error {
 	return rn.raft.propose(data)
 }
 
+// ProposeWithIndex submits a client command and returns the assigned (index, term).
+func (rn *RawNode) ProposeWithIndex(data []byte) (uint64, uint64, error) {
+	return rn.raft.proposeWithIndex(data)
+}
+
+// ReadIndex initiates a linearizable ReadIndex confirmation round.
+func (rn *RawNode) ReadIndex(ctx []byte) error {
+	return rn.raft.readIndex(ctx)
+}
+
+// CommittedInCurrentTerm reports whether the leader has committed at least one
+// entry in its current term (prerequisite for linearizable reads).
+func (rn *RawNode) CommittedInCurrentTerm() bool {
+	return rn.raft.committedInCurrentTerm()
+}
+
 // Status returns a point-in-time snapshot of the node's state.
 func (rn *RawNode) Status() Status {
 	return rn.raft.status()
@@ -75,7 +91,7 @@ func (rn *RawNode) HasReady() bool {
 	if r.log.hasNextCommittedEntries() {
 		return true
 	}
-	if len(r.msgs) > 0 {
+	if len(r.msgs) > 0 || len(r.readStates) > 0 {
 		return true
 	}
 	return false
@@ -113,6 +129,10 @@ func (rn *RawNode) Ready() Ready {
 	if len(r.msgs) > 0 {
 		rd.Messages = r.msgs
 		r.msgs = nil
+	}
+	if len(r.readStates) > 0 {
+		rd.ReadStates = r.readStates
+		r.readStates = nil
 	}
 
 	return rd
