@@ -12,6 +12,7 @@
     <div id="scene-host" class="scene-host"></div>
     <svg id="fallback-svg" class="fallback-svg hidden" viewBox="-260 -210 520 420" aria-label="2D Cluster Topology Fallback"></svg>
   </div>
+  <div id="node-labels" class="node-labels" aria-hidden="true"></div>
 
   <!-- Minimal top status pill -->
   <header class="top-hud">
@@ -22,6 +23,7 @@
       <span class="stat"><span class="stat-label">Term</span> <strong class="mono" id="m-term">1</strong></span>
       <span class="sep"></span>
       <span class="stat"><span class="stat-label">Leader</span> <strong class="mono accent" id="m-leader">—</strong></span>
+      <span class="stale-note hidden" id="m-stale"></span>
       <span class="sep hide-sm"></span>
       <span class="stat hide-sm"><span class="stat-label">Commit</span> <strong class="mono" id="m-commit">0</strong></span>
       <span class="sep hide-sm"></span>
@@ -160,7 +162,7 @@
 
     <!-- Tab: Log -->
     <div class="tab-pane hidden" data-pane="log">
-      <p class="section-note">Solid jade edge = committed · hatched copper = uncommitted.</p>
+      <p class="section-note">Jade edge: committed. Copper edge: not yet committed. Hover a row to expand it.</p>
       <div id="log-rows" class="log-rows"></div>
     </div>
 

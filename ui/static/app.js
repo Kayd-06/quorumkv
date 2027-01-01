@@ -14,7 +14,55 @@ const state = {
   lastTerm: 0,
   lastCommit: 0,
   lastLeader: 0,
+  staleLeaders: new Set(),
+  leaderView: null,
 };
+
+// ---------------------------------------------------------------------------
+// Leader classification.
+//
+// During a partition a minority-side node can still *believe* it is leader at an
+// older term while the majority has elected a new leader. Such a node cannot
+// commit anything. We compute, from the real cut links and alive flags, which
+// nodes each node can still exchange messages with, and call a leader "stale"
+// when its reachable voters are fewer than a majority. The cluster leader shown
+// in the status pill is the highest-term leader that still has a quorum.
+// ---------------------------------------------------------------------------
+function reachableFrom(id, nodes, cutSet) {
+  const alive = new Set(nodes.filter((n) => n.alive).map((n) => n.id));
+  const seen = new Set();
+  if (!alive.has(id)) return seen;
+  seen.add(id);
+  const queue = [id];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const other of alive) {
+      if (seen.has(other)) continue;
+      if (cutSet.has(linkKey(cur, other))) continue;
+      seen.add(other);
+      queue.push(other);
+    }
+  }
+  return seen;
+}
+
+function leaderHasQuorum(nd, nodes, cutSet) {
+  const voters = nd.voters && nd.voters.length ? nd.voters : nodes.map((n) => n.id);
+  const reach = reachableFrom(nd.id, nodes, cutSet);
+  let count = 0;
+  for (const v of voters) if (reach.has(v)) count++;
+  return count * 2 > voters.length;
+}
+
+function classifyLeaders(nodes, cutSet) {
+  const leaders = nodes.filter((n) => n.alive && n.role === "Leader");
+  const withQuorum = leaders
+    .filter((n) => leaderHasQuorum(n, nodes, cutSet))
+    .sort((a, b) => b.term - a.term || a.id - b.id);
+  const active = withQuorum[0] || null;
+  const stale = new Set(leaders.filter((n) => !active || n.id !== active.id).map((n) => n.id));
+  return { active, stale, leaders };
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -46,7 +94,7 @@ class StudioRaftScene {
     // Spring-damped camera state
     this.cam = {
       yaw: 0.55, targetYaw: 0.55,
-      pitch: 0.44, targetPitch: 0.44,
+      pitch: 0.33, targetPitch: 0.33,
       dist: 12.8, targetDist: 12.8,
       look: new THREE.Vector3(0, 0.7, 0),
       targetLook: new THREE.Vector3(0, 0.7, 0),
@@ -67,13 +115,46 @@ class StudioRaftScene {
     }
   }
 
+  makeBackdropTexture() {
+    const c = document.createElement("canvas");
+    c.width = 16; c.height = 512;
+    const ctx = c.getContext("2d");
+    const g = ctx.createLinearGradient(0, 0, 0, 512);
+    g.addColorStop(0, "#c9b7a3");
+    g.addColorStop(0.42, "#dccfbe");
+    g.addColorStop(0.7, "#e6dccd");
+    g.addColorStop(1, "#d3c4b1");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 16, 512);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  makeFloorTexture() {
+    const c = document.createElement("canvas");
+    c.width = 1024; c.height = 1024;
+    const ctx = c.getContext("2d");
+    const g = ctx.createRadialGradient(512, 500, 60, 512, 512, 520);
+    g.addColorStop(0, "#e9dfd1");
+    g.addColorStop(0.28, "#dccfbe");
+    g.addColorStop(0.62, "#c8b7a3");
+    g.addColorStop(1, "#ad9b87");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 1024, 1024);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    return tex;
+  }
+
   buildStudioEnv() {
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     const envScene = new THREE.Scene();
-    envScene.background = new THREE.Color(0xf2efe9);
+    envScene.background = new THREE.Color(0x8c7d6e);
     const topPanel = new THREE.Mesh(
       new THREE.PlaneGeometry(24, 24),
-      new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide })
+      new THREE.MeshBasicMaterial({ color: 0xfff6ea, side: THREE.DoubleSide })
     );
     topPanel.position.set(0, 12, 0);
     topPanel.rotation.x = Math.PI / 2;
@@ -100,24 +181,24 @@ class StudioRaftScene {
     return rt.texture;
   }
 
-  makeGlowSprite(rgbaCenter, rgbaMid) {
+  makeGlowSprite() {
     const c = document.createElement("canvas");
     c.width = 128; c.height = 128;
     const ctx = c.getContext("2d");
     const g = ctx.createRadialGradient(64, 64, 6, 64, 64, 60);
-    g.addColorStop(0, rgbaCenter);
-    g.addColorStop(0.45, rgbaMid);
-    g.addColorStop(1, "rgba(212, 93, 42, 0)");
+    g.addColorStop(0, "rgba(255, 255, 255, 0.95)");
+    g.addColorStop(0.35, "rgba(255, 255, 255, 0.38)");
+    g.addColorStop(1, "rgba(255, 255, 255, 0)");
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, 128, 128);
     const tex = new THREE.CanvasTexture(c);
-    return new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, blending: THREE.NormalBlending }));
+    return new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.8 }));
   }
 
   initWebGL() {
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xf2efe9);
-    this.scene.fog = new THREE.FogExp2(0xf2efe9, 0.0175);
+    this.scene.background = this.makeBackdropTexture();
+    this.scene.fog = new THREE.FogExp2(0xd8c9b6, 0.021);
 
     const w = this.host.clientWidth || window.innerWidth;
     const h = this.host.clientHeight || window.innerHeight;
@@ -134,11 +215,11 @@ class StudioRaftScene {
 
     this.scene.environment = this.buildStudioEnv();
 
-    // Studio 3-point lighting: Hemisphere sky/ground + soft shadow key + warm rim
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0xd8d1c5, 0.85));
+    // Studio 3-point lighting: low ambient fill + strong directional key (upper left) + cool rim
+    this.scene.add(new THREE.HemisphereLight(0xfff1e0, 0x6e5f50, 0.55));
 
-    const key = new THREE.DirectionalLight(0xfffaf2, 1.55);
-    key.position.set(8, 15, 9);
+    const key = new THREE.DirectionalLight(0xfff2e2, 3.1);
+    key.position.set(-7.5, 11, 6.5);
     key.castShadow = true;
     key.shadow.mapSize.set(2048, 2048);
     key.shadow.camera.near = 2;
@@ -147,10 +228,11 @@ class StudioRaftScene {
     key.shadow.camera.left = -d; key.shadow.camera.right = d;
     key.shadow.camera.top = d; key.shadow.camera.bottom = -d;
     key.shadow.bias = -0.0005;
-    key.shadow.radius = 4;
+    key.shadow.radius = 3;
+    key.shadow.intensity = 1;
     this.scene.add(key);
 
-    const rim = new THREE.DirectionalLight(0xd9e8f5, 0.75);
+    const rim = new THREE.DirectionalLight(0xcfe0ee, 1.1);
     rim.position.set(-10, 7, -8);
     this.scene.add(rim);
 
@@ -158,10 +240,10 @@ class StudioRaftScene {
     this.leaderLight.position.set(0, 3.2, 0);
     this.scene.add(this.leaderLight);
 
-    // Architectural studio ground plane catching soft contact shadows
+    // Warm gradient floor catching deeper contact shadows
     const floor = new THREE.Mesh(
       new THREE.PlaneGeometry(120, 120),
-      new THREE.MeshStandardMaterial({ color: 0xf2efe9, roughness: 0.92, metalness: 0.0 })
+      new THREE.MeshStandardMaterial({ map: this.makeFloorTexture(), roughness: 0.86, metalness: 0.0 })
     );
     floor.rotation.x = -Math.PI / 2;
     floor.position.y = -0.04;
@@ -171,7 +253,7 @@ class StudioRaftScene {
     // Refined matte ceramic pedestal ring with brushed titanium inlays
     const plinth = new THREE.Mesh(
       new THREE.CylinderGeometry(5.55, 5.75, 0.14, 72),
-      new THREE.MeshStandardMaterial({ color: 0xe8e3d9, roughness: 0.78, metalness: 0.05 })
+      new THREE.MeshStandardMaterial({ color: 0xd9ccba, roughness: 0.62, metalness: 0.06 })
     );
     plinth.position.y = -0.01;
     plinth.receiveShadow = true;
@@ -179,7 +261,7 @@ class StudioRaftScene {
 
     const track = new THREE.Mesh(
       new THREE.RingGeometry(3.85, 4.35, 72),
-      new THREE.MeshStandardMaterial({ color: 0xddd7cb, roughness: 0.6, metalness: 0.12, side: THREE.DoubleSide })
+      new THREE.MeshStandardMaterial({ color: 0xc9b9a4, roughness: 0.5, metalness: 0.18, side: THREE.DoubleSide })
     );
     track.rotation.x = -Math.PI / 2;
     track.position.y = 0.065;
@@ -188,7 +270,7 @@ class StudioRaftScene {
 
     const inlay = new THREE.Mesh(
       new THREE.TorusGeometry(4.1, 0.016, 12, 96),
-      new THREE.MeshStandardMaterial({ color: 0x9aa0a6, metalness: 0.85, roughness: 0.25 })
+      new THREE.MeshStandardMaterial({ color: 0x8d8175, metalness: 0.9, roughness: 0.28 })
     );
     inlay.rotation.x = Math.PI / 2;
     inlay.position.y = 0.072;
@@ -196,7 +278,7 @@ class StudioRaftScene {
 
     const centerDisc = new THREE.Mesh(
       new THREE.CylinderGeometry(0.85, 0.92, 0.06, 48),
-      new THREE.MeshStandardMaterial({ color: 0xe3ddd1, roughness: 0.72, metalness: 0.08 })
+      new THREE.MeshStandardMaterial({ color: 0xcdbfac, roughness: 0.6, metalness: 0.1 })
     );
     centerDisc.position.y = 0.05;
     centerDisc.receiveShadow = true;
@@ -255,7 +337,7 @@ class StudioRaftScene {
     const w = this.host.clientWidth || window.innerWidth;
     const h = this.host.clientHeight || window.innerHeight;
     const aspect = w / Math.max(1, h);
-    if (aspect < 1.0) return base * (1.0 / Math.max(0.52, aspect));
+    if (aspect < 1.0) return base * Math.min(2.42, 1.0 / Math.max(0.46, aspect) * 1.12);
     return base;
   }
 
@@ -284,7 +366,7 @@ class StudioRaftScene {
 
   resetCamera() {
     this.cam.targetYaw = 0.55;
-    this.cam.targetPitch = 0.46;
+    this.cam.targetPitch = 0.33;
     this.cam.targetDist = this.responsiveDist(13.4);
     this.cam.targetLook.set(0, 0.65, 0);
   }
@@ -304,8 +386,8 @@ class StudioRaftScene {
   spawnRipple(pos, colorHex, maxRadius = 4.6, y = 0.14) {
     if (!this.useWebGL || state.reducedMotion) return;
     const mesh = new THREE.Mesh(
-      new THREE.RingGeometry(0.42, 0.55, 48),
-      new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 0.65, side: THREE.DoubleSide, depthWrite: false })
+      new THREE.RingGeometry(0.46, 0.52, 64),
+      new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 0.5, side: THREE.DoubleSide, depthWrite: false })
     );
     mesh.rotation.x = -Math.PI / 2;
     mesh.position.set(pos.x, y, pos.z);
@@ -316,144 +398,243 @@ class StudioRaftScene {
   makeMonolith(id) {
     const root = new THREE.Group();
 
-    // Recessed floor socket ring (stays fixed on the ceramic pedestal)
+    // Recessed floor socket (stays fixed on the ceramic pedestal)
     const socket = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.84, 0.88, 0.08, 32),
-      new THREE.MeshStandardMaterial({ color: 0xc9c2b5, metalness: 0.35, roughness: 0.45 })
+      new THREE.CylinderGeometry(0.8, 0.86, 0.07, 48),
+      new THREE.MeshStandardMaterial({ color: 0xb3a390, metalness: 0.45, roughness: 0.42 })
     );
-    socket.position.y = 0.08;
+    socket.position.y = 0.075;
     socket.receiveShadow = true;
     root.add(socket);
 
-    // Moving monolith assembly (springs up for Leader, sinks into socket when killed)
+    // Moving assembly (springs up for the Leader, sinks into the socket when killed)
     const bodyGroup = new THREE.Group();
     root.add(bodyGroup);
 
-    const metalDark = new THREE.MeshStandardMaterial({ color: 0x26292e, metalness: 0.72, roughness: 0.32 });
-    const metalBrush = new THREE.MeshStandardMaterial({ color: 0x8e959e, metalness: 0.82, roughness: 0.24 });
+    const polishedDark = new THREE.MeshPhysicalMaterial({
+      color: 0x1d1a18, metalness: 0.55, roughness: 0.22, clearcoat: 1.0, clearcoatRoughness: 0.12,
+    });
+    const brushedRing = new THREE.MeshStandardMaterial({ color: 0xb9aa97, metalness: 0.95, roughness: 0.3 });
 
-    // Chamfered machined base plinth
-    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.76, 0.28, 8), metalDark);
-    base.position.y = 0.24;
+    // Polished dark plinth with a slim brushed collar
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.7, 0.26, 64), polishedDark);
+    base.position.y = 0.22;
     base.castShadow = true;
     base.receiveShadow = true;
     base.userData = { type: "node", id };
     bodyGroup.add(base);
 
-    // 4 sculpted architectural vertical fins framing the glass core
-    for (let k = 0; k < 4; k++) {
-      const ang = (k / 4) * Math.PI * 2 + Math.PI / 4;
-      const fin = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.48, 0.14), metalDark);
-      fin.position.set(Math.cos(ang) * 0.46, 1.08, Math.sin(ang) * 0.46);
-      fin.rotation.y = -ang;
-      fin.castShadow = true;
-      fin.userData = { type: "node", id };
-      bodyGroup.add(fin);
-    }
-
-    // Frosted physical glass chamber
-    const glass = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.46, 0.46, 1.38, 24),
-      new THREE.MeshPhysicalMaterial({
-        color: 0xffffff,
-        roughness: 0.16,
-        metalness: 0.05,
-        transparent: true,
-        opacity: 0.36,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.12,
-      })
+    const rimShell = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.505, 0.525, 1.5, 64, 1, true),
+      new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.02, metalness: 0, transparent: true, opacity: 0.38, side: THREE.BackSide, depthWrite: false, clearcoat: 1 })
     );
-    glass.position.y = 1.08;
+    rimShell.position.y = 1.1;
+    bodyGroup.add(rimShell);
+
+    const collar = new THREE.Mesh(new THREE.TorusGeometry(0.6, 0.022, 12, 72), brushedRing);
+    collar.rotation.x = Math.PI / 2;
+    collar.position.y = 0.35;
+    bodyGroup.add(collar);
+
+    // Substantial crystal volume: the body of the node
+    const glassMat = new THREE.MeshPhysicalMaterial({
+      color: 0xf8f6f2,
+      roughness: 0.03,
+      metalness: 0.0,
+      transmission: 0,
+      thickness: 0.2,
+      ior: 1.5,
+      transparent: true,
+      opacity: 0.40,
+      depthWrite: false,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.05,
+      envMapIntensity: 1.3,
+      attenuationColor: new THREE.Color(0xffffff),
+      attenuationDistance: 6,
+    });
+    glassMat.onBeforeCompile = (shader) => {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        "#include <opaque_fragment>",
+        "float fres = pow(1.0 - abs(dot(normalize(normal), normalize(vViewPosition))), 2.4);\n" +
+        "outgoingLight += vec3(1.0, 0.97, 0.92) * fres * 0.42;\n" +
+        "diffuseColor.a = clamp(diffuseColor.a + fres * 0.38, 0.0, 0.9);\n" +
+        "#include <opaque_fragment>"
+      );
+    };
+    const glass = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.52, 1.5, 64), glassMat);
+    glass.position.y = 1.1;
     glass.userData = { type: "node", id };
     bodyGroup.add(glass);
 
-    // Inner glowing crystal core (reflects role & health)
-    const coreMat = new THREE.MeshStandardMaterial({
-      color: 0x7c8794,
-      emissive: 0x4b5563,
-      emissiveIntensity: 0.5,
-      roughness: 0.18,
-      metalness: 0.15,
-    });
-    const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.28, 1), coreMat);
-    core.scale.set(1, 1.95, 1);
-    core.position.y = 1.08;
-    core.userData = { type: "node", id };
-    bodyGroup.add(core);
-
-    // Subtle localized bloom sprite (visible only on Leader / Candidate)
-    const glow = this.makeGlowSprite("rgba(224, 104, 52, 0.34)", "rgba(224, 104, 52, 0.12)");
-    glow.position.y = 1.12;
-    glow.scale.set(2.6, 2.6, 1);
-    glow.visible = false;
-    bodyGroup.add(glow);
-
-    // Machined brushed-titanium top cap
-    const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.64, 0.18, 8), metalBrush);
+    // Slim top cap
+    const capGlass = new THREE.MeshPhysicalMaterial({ color: 0xf7f3ee, roughness: 0.08, metalness: 0, transmission: 0.86, thickness: 0.2, ior: 1.45, transparent: true, clearcoat: 1 });
+    const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.48, 0.045, 64), capGlass);
     cap.position.y = 1.88;
+    const capLip = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.028, 12, 72), polishedDark);
+    capLip.rotation.x = Math.PI / 2;
+    capLip.position.y = 1.9;
+    capLip.castShadow = true;
+    bodyGroup.add(capLip);
     cap.castShadow = true;
     cap.userData = { type: "node", id };
     bodyGroup.add(cap);
+    const capRing = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.016, 10, 72), brushedRing);
+    capRing.rotation.x = Math.PI / 2;
+    capRing.position.y = 1.85;
+    bodyGroup.add(capRing);
 
-    // Delicate brass gimbal crown (Leader only)
+    // Luminous inner core: the focal point; its colour and intensity encode role & health
+    const coreMat = new THREE.MeshBasicMaterial({
+      color: 0x2f78b8,
+      toneMapped: false,
+    });
+    const core = new THREE.Mesh(new THREE.CapsuleGeometry(0.27, 0.92, 12, 32), coreMat);
+    core.position.y = 1.1;
+    core.userData = { type: "node", id };
+    bodyGroup.add(core);
+
+    // Soft halo around the core only (tasteful bloom substitute, no post-processing pass)
+    const glow = this.makeGlowSprite();
+    glow.position.y = 1.1;
+    glow.scale.set(2.2, 2.6, 1);
+    bodyGroup.add(glow);
+
+    // Thin halo ring above the cap: solid brass for the quorum leader, hollow/dim for a stale leader
     const crown = new THREE.Mesh(
-      new THREE.TorusGeometry(0.76, 0.028, 12, 48),
-      new THREE.MeshStandardMaterial({ color: 0xd45d2a, metalness: 0.88, roughness: 0.22, emissive: 0xd45d2a, emissiveIntensity: 0.35 })
+      new THREE.TorusGeometry(0.66, 0.02, 12, 64),
+      new THREE.MeshStandardMaterial({ color: 0xe08a3c, metalness: 0.7, roughness: 0.25, emissive: 0xe07a2a, emissiveIntensity: 0.9 })
     );
     crown.rotation.x = Math.PI / 2;
-    crown.position.y = 2.15;
+    crown.position.y = 2.08;
     crown.visible = false;
     bodyGroup.add(crown);
 
-    // Clean minimal floating badge
-    const badge = this.makeNodeBadge("N" + id, "Follower", "#5c6168");
-    badge.position.y = 2.68;
-    bodyGroup.add(badge);
+    const staleRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.66, 0.012, 8, 64),
+      new THREE.MeshStandardMaterial({ color: 0x8a7d70, metalness: 0.4, roughness: 0.6, transparent: true, opacity: 0.7 })
+    );
+    staleRing.rotation.x = Math.PI / 2;
+    staleRing.position.y = 2.08;
+    staleRing.visible = false;
+    bodyGroup.add(staleRing);
 
-    // Hitbox for smooth hover/click
+    // Candidate ring (teal), pulses with the candidate state
+    const candRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.78, 0.018, 10, 64),
+      new THREE.MeshBasicMaterial({ color: 0x19a7b8, transparent: true, opacity: 0.85 })
+    );
+    candRing.rotation.x = Math.PI / 2;
+    candRing.position.y = 0.12;
+    candRing.visible = false;
+    root.add(candRing);
+
     const hit = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.8, 0.8, 2.2, 12),
+      new THREE.CylinderGeometry(0.78, 0.78, 2.2, 12),
       new THREE.MeshBasicMaterial({ visible: false })
     );
     hit.position.y = 1.1;
     hit.userData = { type: "node", id };
     bodyGroup.add(hit);
 
-    return { root, bodyGroup, core, coreMat, glow, crown, badge, hit, lift: 0, liftVel: 0, targetLift: 0, pos: new THREE.Vector3(), lastBadge: "" };
+    return {
+      root, bodyGroup, core, coreMat, glow, crown, staleRing, candRing, glassMat, hit,
+      lift: 0, liftVel: 0, targetLift: 0, pos: new THREE.Vector3(), kind: "follower", label: null,
+    };
   }
 
-  makeNodeBadge(num, role, accentHex) {
-    const c = document.createElement("canvas");
-    c.width = 256; c.height = 68;
-    const ctx = c.getContext("2d");
-    // Frosted rounded pill
-    ctx.fillStyle = "rgba(252, 250, 246, 0.90)";
-    ctx.strokeStyle = "rgba(26, 28, 30, 0.14)";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.roundRect(18, 12, 220, 44, 22);
-    ctx.fill();
-    ctx.stroke();
-
-    // Accent dot
-    ctx.fillStyle = accentHex;
-    ctx.beginPath();
-    ctx.arc(46, 34, 6, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.fillStyle = "#1a1c1e";
-    ctx.font = "600 20px sans-serif";
-    ctx.textBaseline = "middle";
-    ctx.fillText(num + " · " + role, 64, 35);
-
-    const tex = new THREE.CanvasTexture(c);
-    tex.anisotropy = 4;
-    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true }));
-    sp.scale.set(1.62, 0.43, 1);
-    return sp;
+  updateNodeLabel(rec, nd, isStale) {
+    const layer = $("node-labels");
+    if (!layer) return;
+    if (!rec.label) {
+      rec.label = document.createElement("div");
+      rec.label.className = "node-chip";
+      layer.appendChild(rec.label);
+    }
+    const kind = rec.kind;
+    const narrow = (this.host.clientWidth || window.innerWidth) < 560;
+    const roleText = !nd.alive ? "Offline"
+      : isStale ? (narrow ? "stale · t" + nd.term : "stale leader · term " + nd.term + " (no quorum)")
+      : nd.role === "PreCandidate" ? (narrow ? "Pre-vote · t" + nd.term : "Pre-vote · term " + nd.term)
+      : narrow ? nd.role + " · t" + nd.term : nd.role + " · term " + nd.term;
+    const key = kind + roleText + (narrow ? "|n" : "");
+    if (rec.label.dataset.key !== key) {
+      rec.label.dataset.key = key;
+      rec.label.className = "node-chip " + kind;
+      rec.label.innerHTML = '<i></i><b>N' + nd.id + '</b><span>' + escapeHtml(roleText) + '</span>';
+    }
   }
 
+  updateLabels() {
+    const w = this.host.clientWidth || window.innerWidth;
+    const h = this.host.clientHeight || window.innerHeight;
+    const v = new THREE.Vector3();
+    const proj = (x, y, z) => {
+      v.set(x, y, z).project(this.camera);
+      return { x: (v.x * 0.5 + 0.5) * w, y: (-v.y * 0.5 + 0.5) * h, z: v.z };
+    };
+    const boxes = [];
+    for (const rec of this.nodes.values()) {
+      const lift = rec.bodyGroup.position.y;
+      const top = proj(rec.pos.x, lift + 2.0, rec.pos.z);
+      const bot = proj(rec.pos.x, Math.min(lift, 0) + 0.02, rec.pos.z);
+      const edge = proj(rec.pos.x + 0.72, lift + 1.0, rec.pos.z);
+      const halfW = Math.max(12, Math.abs(edge.x - top.x));
+      boxes.push({ id: rec.data ? rec.data.id : 0, l: top.x - halfW, r: top.x + halfW, t: top.y - 2, b: bot.y + 2 });
+    }
+    const placed = [];
+    const items = [];
+    for (const rec of this.nodes.values()) {
+      if (!rec.label) continue;
+      const lift = rec.bodyGroup.position.y;
+      const topY = lift + (rec.crown.visible || rec.staleRing.visible ? 2.62 : 2.22);
+      const p = proj(rec.pos.x, topY, rec.pos.z);
+      const bot = proj(rec.pos.x, Math.min(lift, 0) + 0.02, rec.pos.z);
+      if (p.z > 1) { rec.label.style.display = 'none'; continue; }
+      rec.label.style.display = '';
+      items.push({ rec, x: p.x, y: p.y, by: bot.y, w: rec.label.offsetWidth || 90, h: rec.label.offsetHeight || 24 });
+    }
+    items.sort((a, b) => b.y - a.y);
+    const overlapArea = (rc, o) => {
+      const ix = Math.min(rc.r, o.r) - Math.max(rc.l, o.l);
+      const iy = Math.min(rc.b, o.b) - Math.max(rc.t, o.t);
+      return ix > 0 && iy > 0 ? ix * iy : 0;
+    };
+    for (const it of items) {
+      const lw = it.w, lh = it.h;
+      const rectAt = (cx, by) => ({ l: cx - lw / 2, r: cx + lw / 2, t: by - lh, b: by });
+      const own = it.rec.data ? it.rec.data.id : -1;
+      const others = boxes;
+      const cands = [];
+      const push = (cx, by, cost) => cands.push({ cx, by, cost });
+      push(it.x, it.y - 5, 0);
+      for (let s = 1; s <= 4; s++) {
+        push(it.x, it.y - 5 - s * (lh + 3), 10 + s * 26);
+        push(it.x - s * 16, it.y - 5, 4 + s * 5);
+        push(it.x + s * 16, it.y - 5, 4 + s * 5);
+      }
+      const midY = (it.y + it.by) / 2;
+      push(it.x - lw / 2 - 18, midY + lh / 2, 16);
+      push(it.x + lw / 2 + 18, midY + lh / 2, 16);
+      push(it.x, it.by + lh + 8, 34);
+      push(it.x - lw * 0.55, it.by + lh + 6, 38);
+      push(it.x + lw * 0.55, it.by + lh + 6, 38);
+      let best = null;
+      for (const c of cands) {
+        const halfW = lw / 2;
+        const cx = Math.max(halfW + 4, Math.min(w - halfW - 4, c.cx));
+        const by = Math.max(lh + 4, Math.min(h - 4, c.by));
+        const rc = rectAt(cx, by);
+        let pen = c.cost + Math.abs(cx - c.cx) * 0.4;
+        for (const o of placed) pen += overlapArea(rc, o) * 4;
+        for (const o of others) pen += overlapArea(rc, o) * 2.5;
+        if (rc.t < 64) pen += 800;
+        if (!best || pen < best.pen) best = { cx, by, pen };
+      }
+      placed.push(rectAt(best.cx, best.by));
+      it.rec.label.style.transform = 'translate(' + Math.round(best.cx) + 'px,' + Math.round(best.by) + 'px) translate(-50%,-100%)';
+    }
+  }
   syncCluster(cluster) {
     const nodeList = cluster.nodes || [];
     const n = Math.max(nodeList.length, 1);
@@ -468,6 +649,7 @@ class StudioRaftScene {
     for (const [id, rec] of this.nodes.entries()) {
       if (!activeIds.has(id)) {
         this.scene.remove(rec.root);
+        if (rec.label) rec.label.remove();
         this.nodes.delete(id);
       }
     }
@@ -489,41 +671,43 @@ class StudioRaftScene {
       rec.data = nd;
 
       const isLeader = nd.alive && nd.role === "Leader";
+      const isStale = isLeader && state.staleLeaders.has(nd.id);
       const isCand = nd.alive && (nd.role === "Candidate" || nd.role === "PreCandidate");
+      rec.kind = !nd.alive ? "offline" : isStale ? "stale" : isLeader ? "leader" : isCand ? "candidate" : "follower";
 
-      rec.targetLift = !nd.alive ? -1.32 : isLeader ? 0.38 : isCand ? 0.16 : 0.0;
-      rec.crown.visible = isLeader;
-      rec.glow.visible = isLeader || isCand;
+      rec.targetLift = !nd.alive ? -1.32 : isStale ? 0.1 : isLeader ? 0.38 : isCand ? 0.16 : 0.0;
+      rec.crown.visible = isLeader && !isStale;
+      rec.staleRing.visible = isStale;
+      rec.candRing.visible = isCand;
 
+      const setCore = (color, emissive, intensity, glowHex, glowOpacity, glowScale) => {
+        rec.coreMat.color.setHex(color);
+        if (rec.coreMat.emissive) { rec.coreMat.emissive.setHex(emissive); rec.coreMat.emissiveIntensity = intensity; }
+        rec.glow.material.color.setHex(glowHex);
+        rec.glow.material.opacity = glowOpacity;
+        rec.glow.scale.set(glowScale, glowScale * 1.2, 1);
+        rec.glow.visible = glowOpacity > 0;
+      };
+      if (nd.alive) {
+        rec.glassMat.opacity = 0.48;
+        rec.glassMat.color.setHex(0xf3f6f8);
+      }
       if (!nd.alive) {
-        rec.coreMat.color.setHex(0x3a3233);
-        rec.coreMat.emissive.setHex(0xc83e37);
-        rec.coreMat.emissiveIntensity = 0.25;
+        setCore(0x3a332e, 0x000000, 0, 0x000000, 0, 1);
+        rec.glassMat.opacity = 0.72;
+        rec.glassMat.color.setHex(0x6b6058);
+      } else if (isStale) {
+        setCore(0x8a5a3c, 0x9a5a30, 0.35, 0xc07a48, 0.18, 1.6);
       } else if (isLeader) {
-        rec.coreMat.color.setHex(0xf59e56);
-        rec.coreMat.emissive.setHex(0xd45d2a);
-        rec.coreMat.emissiveIntensity = 1.9;
+        setCore(0xff9a2e, 0xff7a18, 3.1, 0xff9a3c, 0.55, 2.0);
         leaderRec = rec;
       } else if (isCand) {
-        rec.coreMat.color.setHex(0x38b6c7);
-        rec.coreMat.emissive.setHex(0x0f8596);
-        rec.coreMat.emissiveIntensity = 1.6;
+        setCore(0x7fe3ee, 0x14b8cc, 2.0, 0x2cc4d6, 0.7, 2.3);
       } else {
-        rec.coreMat.color.setHex(0x94a3b8);
-        rec.coreMat.emissive.setHex(nd.id === state.selectedNode ? 0x3b82f6 : 0x475569);
-        rec.coreMat.emissiveIntensity = nd.id === state.selectedNode ? 0.65 : 0.28;
+        setCore(0x1f6fb8, 0x1d6cb0, 1.6, 0x2f7fc4, 0.28, 1.45);
       }
 
-      const roleLabel = !nd.alive ? "Offline" : nd.role === "PreCandidate" ? "Pre-Vote" : nd.role;
-      const dotCol = !nd.alive ? "#c83e37" : isLeader ? "#d45d2a" : isCand ? "#0f8596" : "#64748b";
-      const bKey = roleLabel + dotCol;
-      if (rec.lastBadge !== bKey) {
-        rec.bodyGroup.remove(rec.badge);
-        rec.badge = this.makeNodeBadge("N" + nd.id, roleLabel, dotCol);
-        rec.badge.position.y = 2.68;
-        rec.bodyGroup.add(rec.badge);
-        rec.lastBadge = bKey;
-      }
+      this.updateNodeLabel(rec, nd, isStale);
     });
 
     if (leaderRec) {
@@ -546,7 +730,7 @@ class StudioRaftScene {
 
         let lk = this.links.get(key);
         if (!lk) {
-          const mat = new THREE.MeshStandardMaterial({ color: 0xb7b0a4, metalness: 0.65, roughness: 0.35 });
+          const mat = new THREE.MeshStandardMaterial({ color: 0x6f6256, metalness: 0.55, roughness: 0.38 });
           const halfA = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 1, 8), mat.clone());
           const halfB = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 1, 8), mat.clone());
           const fracture = new THREE.Mesh(
@@ -650,7 +834,8 @@ class StudioRaftScene {
     if (ud.type === "node") {
       const nd = this.nodes.get(ud.id)?.data;
       if (!nd) return;
-      tip.innerHTML = '<div class="ht-title">Node ' + nd.id + ' · ' + (nd.alive ? nd.role : 'Offline') + '</div>' +
+      const staleTip = nd.alive && state.staleLeaders.has(nd.id);
+      tip.innerHTML = '<div class="ht-title">Node ' + nd.id + ' · ' + (!nd.alive ? 'Offline' : staleTip ? 'Stale leader (no quorum)' : nd.role) + '</div>' +
         '<div class="ht-sub">Term ' + nd.term + ' · Commit ' + nd.commit_index + '</div>' +
         '<div class="ht-hint">Click to focus &amp; inspect</div>';
       tip.classList.remove("hidden");
@@ -711,7 +896,19 @@ class StudioRaftScene {
         rec.core.rotation.y = now * 0.0008;
         if (rec.crown.visible) rec.crown.rotation.z = now * 0.0009;
       }
+      // Candidate cores pulse teal only while the node really is a candidate.
+      if (rec.kind === "candidate") {
+        const pulse = state.reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(now * 0.007);
+        rec.coreMat.color.setRGB(0.08 + pulse * 0.18, 0.55 + pulse * 0.32, 0.62 + pulse * 0.28);
+        rec.glow.material.opacity = 0.4 + pulse * 0.45;
+        if (rec.candRing) {
+          rec.candRing.material.opacity = 0.45 + pulse * 0.5;
+          const sc = 1 + pulse * 0.08;
+          rec.candRing.scale.set(sc, sc, 1);
+        }
+      }
     }
+    if (this.useWebGL) this.updateLabels();
 
     // Update physical two-half links (tear apart / re-knit spring)
     const up = new THREE.Vector3(0, 1, 0);
@@ -745,7 +942,7 @@ class StudioRaftScene {
       lk.fracture.visible = lk.tear > 0.25;
       if (lk.fracture.visible && !state.reducedMotion) lk.fracture.rotation.z = now * 0.002;
 
-      const col = lk.tear > 0.25 ? 0xc83e37 : 0xb5aea2;
+      const col = lk.tear > 0.25 ? 0xc0392b : 0x6f6256;
       lk.halfA.material.color.setHex(col);
       lk.halfB.material.color.setHex(col);
     }
@@ -887,7 +1084,7 @@ function renderInspector() {
   const nd = nodes.find((x) => x.id === state.selectedNode) || nodes[0];
   if (!nd) return;
   $("ins-id").textContent = "Node " + nd.id + (nd.alive ? " · Online" : " · Killed");
-  $("ins-role").textContent = nd.alive ? nd.role : "Offline";
+  $("ins-role").textContent = !nd.alive ? "Offline" : state.staleLeaders.has(nd.id) ? "Stale leader (no quorum)" : nd.role;
   $("ins-term").textContent = String(nd.term);
   $("ins-idx").textContent = nd.commit_index + " / " + nd.last_index;
 }
@@ -923,17 +1120,57 @@ function renderKVList() {
   });
 }
 
+function parseSummary(e) {
+  const sum = e.summary || "";
+  let m = /^PUT (\S+?)=(.*)$/s.exec(sum);
+  if (m) return { op: "PUT", key: m[1], val: m[2] };
+  m = /^DEL (\S+)$/.exec(sum);
+  if (m) return { op: "DEL", key: m[1], val: "" };
+  m = /^CAS (\S+)$/.exec(sum);
+  if (m) return { op: "CAS", key: m[1], val: "" };
+  if (e.type === "noop" || sum === "leader_noop") return { op: "NOOP", key: "", val: "leader no-op" };
+  if (e.type === "conf") return { op: "CONF", key: "", val: "membership change" };
+  return { op: "CMD", key: "", val: sum };
+}
+
 function renderLogs() {
   const nodes = state.cluster?.nodes || [];
+  const clusterCommit = Math.max(0, ...nodes.filter((n) => n.alive).map((n) => n.commit_index || 0));
+  const clusterLast = Math.max(0, ...nodes.filter((n) => n.alive).map((n) => n.last_index || 0));
   $("log-rows").innerHTML = nodes.map((nd) => {
-    const cls = !nd.alive ? "dead" : nd.role === "Leader" ? "leader" : "";
-    const entries = (nd.log_entries || []).slice(-14);
-    const tape = entries.length === 0
-      ? '<span class="section-note">No entries</span>'
-      : entries.map((e) =>
-          '<div class="lentry ' + (e.committed ? 'committed' : 'uncommitted') + '">#' + e.index + ' · T' + e.term + ' ' + escapeHtml(e.summary) + '</div>'
-        ).join("");
-    return '<div class="log-node-block"><div class="log-node-head ' + cls + '"><span>Node ' + nd.id + ' · ' + (nd.alive ? nd.role : 'Offline') + '</span><span class="mono muted">commit ' + nd.commit_index + '</span></div><div class="log-tape">' + tape + '</div></div>';
+    const isStale = state.staleLeaders.has(nd.id);
+    const cls = !nd.alive ? "dead" : isStale ? "stale" : nd.role === "Leader" ? "leader" : "";
+    const roleText = !nd.alive ? "Offline" : isStale ? "Stale leader" : nd.role === "PreCandidate" ? "Pre-vote" : nd.role;
+    const entries = nd.log_entries || [];
+    const snap = nd.snapshot_index || 0;
+    const lagging = nd.alive && ((nd.last_index || 0) < clusterLast || (nd.commit_index || 0) < clusterCommit);
+    let tape = "";
+    if (snap > 0) {
+      tape += '<div class="lsnap" title="Entries up to index ' + snap + ' were compacted into a snapshot">Snapshot ≤ ' + snap + '</div>';
+    }
+    if (entries.length === 0) {
+      let note;
+      if (!nd.alive) note = "Node is offline";
+      else if (lagging) note = "Catching up…";
+      else if (snap > 0 && (nd.last_index || 0) <= snap) note = "All entries compacted into the snapshot";
+      else if ((nd.last_index || 0) === 0) note = "Log is empty";
+      else note = "No entries available";
+      tape += '<div class="lempty">' + note + '</div>';
+    } else {
+      tape += entries.map((e) => {
+        const p = parseSummary(e);
+        const full = "#" + e.index + " · term " + e.term + " · " + p.op + (p.key ? " " + p.key : "") + (p.val ? " = " + p.val : "");
+        return '<div class="lentry ' + (e.committed ? 'committed' : 'uncommitted') + '" title="' + escapeHtml(full) + '">' +
+          '<span class="l-idx mono">#' + e.index + '</span>' +
+          '<span class="l-term mono">T' + e.term + '</span>' +
+          '<span class="l-op ' + p.op.toLowerCase() + '">' + p.op + '</span>' +
+          '<span class="l-kv">' + (p.key ? '<span class="l-key mono">' + escapeHtml(p.key) + '</span>' : '') +
+          (p.val ? '<span class="l-val mono">' + (p.key ? "= " : "") + escapeHtml(p.val) + '</span>' : '') + '</span>' +
+          '</div>';
+      }).join("");
+    }
+    const lag = lagging ? '<span class="lag-chip">catching up</span>' : '';
+    return '<div class="log-node-block"><div class="log-node-head ' + cls + '"><span>Node ' + nd.id + ' · ' + roleText + ' · term ' + nd.term + lag + '</span><span class="mono muted">commit ' + nd.commit_index + '</span></div><div class="log-tape">' + tape + '</div></div>';
   }).join("");
 }
 
@@ -971,12 +1208,18 @@ function applyClusterSnapshot(snap) {
   document.querySelectorAll(".fault-only").forEach((el) => { el.disabled = !state.demoFaults; });
 
   const nodes = snap.nodes || [];
-  let maxTerm = 0, maxCommit = 0, leaderId = 0;
+  let maxTerm = 0, maxCommit = 0;
   for (const nd of nodes) {
-    if (nd.term > maxTerm) maxTerm = nd.term;
-    if (nd.commit_index > maxCommit) maxCommit = nd.commit_index;
-    if (nd.alive && nd.role === "Leader") leaderId = nd.id;
+    if (nd.alive && nd.term > maxTerm) maxTerm = nd.term;
+    if (nd.alive && nd.commit_index > maxCommit) maxCommit = nd.commit_index;
   }
+  const lv = classifyLeaders(nodes, state.cutSet);
+  state.staleLeaders = lv.stale;
+  state.leaderView = lv;
+  const leaderId = lv.active ? lv.active.id : 0;
+  // The pill term is the term of the leader that holds quorum (falls back to the
+  // highest live term while an election is in flight).
+  const pillTerm = lv.active ? lv.active.term : maxTerm;
 
   // Trigger real-event motion accents on commit wave or new leader election
   if (state.lastCommit > 0 && maxCommit > state.lastCommit) {
@@ -991,8 +1234,21 @@ function applyClusterSnapshot(snap) {
   state.lastCommit = maxCommit;
   state.lastLeader = leaderId;
 
-  $("m-term").textContent = String(maxTerm);
+  $("m-term").textContent = String(pillTerm);
   $("m-leader").textContent = leaderId ? "N" + leaderId : "Electing";
+  const staleNote = $("m-stale");
+  if (staleNote) {
+    if (lv.stale.size) {
+      const parts = [...lv.stale].sort((a, b) => a - b).map((id) => {
+        const n = nodes.find((x) => x.id === id);
+        return "N" + id + " · term " + (n ? n.term : "?");
+      });
+      staleNote.textContent = "Stale leader " + parts.join(", ") + " (no quorum)";
+      staleNote.classList.remove("hidden");
+    } else {
+      staleNote.classList.add("hidden");
+    }
+  }
   $("m-commit").textContent = String(maxCommit);
   $("m-tput").textContent = (snap.throughput_ops_sec || 0).toFixed(1) + "/s";
 
