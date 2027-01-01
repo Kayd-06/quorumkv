@@ -1,13 +1,14 @@
 package raft
 
 import (
+	"errors"
 	"math/rand"
 	"slices"
 )
 
 // raftCore implements the single-threaded, deterministic Raft consensus
-// state machine (Ongaro & Ousterhout, 2014) with PreVote and fast log
-// conflict backoff.
+// state machine (Ongaro & Ousterhout, 2014) with PreVote, fast log conflict
+// backoff, and InstallSnapshot replication.
 type raftCore struct {
 	id    NodeID
 	peers []NodeID
@@ -30,10 +31,10 @@ type raftCore struct {
 	msgs []Message
 
 	// Timing (logical ticks).
-	electionTick             int
-	heartbeatTick            int
-	electionElapsed          int
-	heartbeatElapsed         int
+	electionTick              int
+	heartbeatTick             int
+	electionElapsed           int
+	heartbeatElapsed          int
 	randomizedElectionTimeout int
 
 	maxEntriesPerMsg int
@@ -45,11 +46,11 @@ func newRaftCore(cfg Config) (*raftCore, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	st, err := cfg.Storage.InitialState()
+	hs, err := cfg.Storage.InitialState()
 	if err != nil {
 		return nil, err
 	}
-	rl, err := newRaftLog(cfg.Storage)
+	rl, err := newRaftLog(cfg.Storage, hs)
 	if err != nil {
 		return nil, err
 	}
@@ -71,8 +72,8 @@ func newRaftCore(cfg Config) (*raftCore, error) {
 	r := &raftCore{
 		id:               cfg.ID,
 		peers:            peers,
-		term:             st.Term,
-		vote:             st.Vote,
+		term:             hs.Term,
+		vote:             hs.Vote,
 		role:             RoleFollower,
 		lead:             0,
 		log:              rl,
@@ -118,16 +119,20 @@ func (r *raftCore) softState() SoftState {
 }
 
 func (r *raftCore) status() Status {
+	snap, _ := r.log.snapshot()
 	return Status{
-		ID:          r.id,
-		Role:        r.role,
-		Term:        r.term,
-		Vote:        r.vote,
-		Lead:        r.lead,
-		CommitIndex: r.log.committed,
-		LastApplied: r.log.applied,
-		LastIndex:   r.log.lastIndex(),
-		LastTerm:    r.log.lastTerm(),
+		ID:            r.id,
+		Role:          r.role,
+		Term:          r.term,
+		Vote:          r.vote,
+		Lead:          r.lead,
+		CommitIndex:   r.log.committed,
+		LastApplied:   r.log.applied,
+		FirstIndex:    r.log.firstIndex(),
+		LastIndex:     r.log.lastIndex(),
+		LastTerm:      r.log.lastTerm(),
+		SnapshotIndex: snap.Metadata.Index,
+		SnapshotTerm:  snap.Metadata.Term,
 	}
 }
 
@@ -164,7 +169,6 @@ func (r *raftCore) propose(data []byte) error {
 	r.matchIndex[r.id] = idx
 	r.nextIndex[r.id] = idx + 1
 
-	// Single-node cluster can commit immediately.
 	if len(r.peers) == 1 {
 		r.maybeAdvanceCommit()
 		return nil
@@ -262,8 +266,6 @@ func (r *raftCore) becomeLeader() {
 		r.matchIndex[peer] = 0
 	}
 
-	// Append a no-op entry in the new term (Raft section 8) so entries from
-	// previous terms can be committed once this no-op is replicated to a quorum.
 	noopIdx := lastIdx + 1
 	r.log.appendEntries(Entry{
 		Term:  r.term,
@@ -295,11 +297,14 @@ func (r *raftCore) step(m Message) {
 		r.handleAppendEntries(m)
 	case MsgAppendEntriesResp:
 		r.handleAppendEntriesResp(m)
+	case MsgInstallSnapshot:
+		r.handleInstallSnapshot(m)
+	case MsgInstallSnapshotResp:
+		r.handleInstallSnapshotResp(m)
 	}
 }
 
 func (r *raftCore) handlePreVote(m Message) {
-	// PreVote must never modify this node's term, vote, or role.
 	if m.Term < r.term {
 		r.send(Message{
 			Type:    MsgPreVoteResp,
@@ -310,8 +315,6 @@ func (r *raftCore) handlePreVote(m Message) {
 		return
 	}
 
-	// Reject PreVote if we believe a healthy leader currently exists
-	// (Raft dissertation section 9.6).
 	if r.role == RoleLeader || (r.lead != 0 && r.electionElapsed < r.electionTick) {
 		r.send(Message{
 			Type:    MsgPreVoteResp,
@@ -348,7 +351,6 @@ func (r *raftCore) handlePreVoteResp(m Message) {
 	}
 	if !m.Granted {
 		if m.Term > r.term {
-			// Peer is already at a higher term; step down and catch up.
 			r.becomeFollower(m.Term, 0)
 			return
 		}
@@ -356,7 +358,6 @@ func (r *raftCore) handlePreVoteResp(m Message) {
 		return
 	}
 	if m.Term != r.term+1 {
-		// Stale PreVoteResp from an earlier pre-election.
 		return
 	}
 	r.votes[m.From] = true
@@ -435,8 +436,6 @@ func (r *raftCore) handleAppendEntries(m Message) {
 		return
 	}
 
-	// Valid leader in current or higher term.
-	// Note: becomeFollower only clears r.vote when m.Term > r.term.
 	if m.Term > r.term || r.role != RoleFollower {
 		r.becomeFollower(m.Term, m.From)
 	} else {
@@ -458,7 +457,32 @@ func (r *raftCore) handleAppendEntries(m Message) {
 		return
 	}
 
-	prevTerm := r.log.mustTerm(m.LogIndex)
+	prevTerm, err := r.log.term(m.LogIndex)
+	if errors.Is(err, ErrCompacted) {
+		// Delayed/stale AppendEntries whose PrevLogIndex is already behind our
+		// compacted snapshot. Tell the leader we already have everything up to
+		// our committed watermark so it advances nextIndex.
+		r.send(Message{
+			Type:       MsgAppendEntriesResp,
+			To:         m.From,
+			Term:       r.term,
+			Success:    true,
+			MatchIndex: r.log.committed,
+		})
+		return
+	}
+	if err != nil {
+		r.send(Message{
+			Type:          MsgAppendEntriesResp,
+			To:            m.From,
+			Term:          r.term,
+			Success:       false,
+			ConflictTerm:  0,
+			ConflictIndex: lastIdx + 1,
+		})
+		return
+	}
+
 	if prevTerm != m.LogTerm {
 		conflictIdx := r.log.findFirstIndexOfTerm(m.LogIndex, prevTerm)
 		r.send(Message{
@@ -472,8 +496,6 @@ func (r *raftCore) handleAppendEntries(m Message) {
 		return
 	}
 
-	// Append any new or conflicting entries (Figure 2 rules 3 & 4).
-	// If all incoming entries already match our log, do not truncate!
 	if len(m.Entries) > 0 {
 		if ci := r.log.findConflict(m.Entries); ci != 0 {
 			offset := ci - m.Entries[0].Index
@@ -481,8 +503,6 @@ func (r *raftCore) handleAppendEntries(m Message) {
 		}
 	}
 
-	// Update commitIndex (Figure 2 rule 5):
-	// min(leaderCommit, index of last new entry).
 	lastNewIndex := m.LogIndex + uint64(len(m.Entries))
 	if m.LeaderCommit > r.log.committed {
 		newCommit := min(m.LeaderCommit, lastNewIndex)
@@ -517,19 +537,15 @@ func (r *raftCore) handleAppendEntriesResp(m Message) {
 			r.nextIndex[m.From] = r.matchIndex[m.From] + 1
 		}
 		if r.maybeAdvanceCommit() {
-			// Immediately notify followers of the newly committed index.
 			r.bcastAppend()
 			return
 		}
-		// If the follower still lags behind (e.g., due to MaxEntriesPerMsg),
-		// send the next batch immediately.
 		if r.nextIndex[m.From] <= r.log.lastIndex() {
 			r.sendAppend(m.From)
 		}
 		return
 	}
 
-	// Fast conflict backoff (Raft section 5.3).
 	var newNext uint64
 	if m.ConflictTerm != 0 {
 		if lastOfTerm := r.log.findLastIndexOfTerm(m.ConflictTerm); lastOfTerm != 0 {
@@ -549,8 +565,6 @@ func (r *raftCore) handleAppendEntriesResp(m Message) {
 		newNext = minNext
 	}
 
-	// Guard against stale/reordered rejections pushing nextIndex backward past
-	// confirmed matchIndex or forward past current nextIndex.
 	if newNext < r.nextIndex[m.From] {
 		r.nextIndex[m.From] = newNext
 		r.sendAppend(m.From)
@@ -558,6 +572,100 @@ func (r *raftCore) handleAppendEntriesResp(m Message) {
 		r.nextIndex[m.From]--
 		r.sendAppend(m.From)
 	}
+}
+
+func (r *raftCore) handleInstallSnapshot(m Message) {
+	if m.Term < r.term {
+		r.send(Message{
+			Type:    MsgInstallSnapshotResp,
+			To:      m.From,
+			Term:    r.term,
+			Success: false,
+		})
+		return
+	}
+
+	if m.Term > r.term || r.role != RoleFollower {
+		r.becomeFollower(m.Term, m.From)
+	} else {
+		r.lead = m.From
+		r.electionElapsed = 0
+	}
+
+	if m.Snapshot == nil || m.Snapshot.IsEmpty() {
+		r.send(Message{
+			Type:    MsgInstallSnapshotResp,
+			To:      m.From,
+			Term:    r.term,
+			Success: false,
+		})
+		return
+	}
+
+	snap := *m.Snapshot
+	if snap.Metadata.Index <= r.log.committed {
+		// Already committed at or past this snapshot; ignore without regressing.
+		r.send(Message{
+			Type:       MsgInstallSnapshotResp,
+			To:         m.From,
+			Term:       r.term,
+			Success:    true,
+			MatchIndex: r.log.committed,
+		})
+		return
+	}
+
+	if r.log.matchTerm(snap.Metadata.Index, snap.Metadata.Term) {
+		// Fast-forward commitIndex if we already hold the exact entry.
+		r.log.committed = snap.Metadata.Index
+		r.send(Message{
+			Type:       MsgInstallSnapshotResp,
+			To:         m.From,
+			Term:       r.term,
+			Success:    true,
+			MatchIndex: snap.Metadata.Index,
+		})
+		return
+	}
+
+	r.log.restore(snap)
+	r.send(Message{
+		Type:       MsgInstallSnapshotResp,
+		To:         m.From,
+		Term:       r.term,
+		Success:    true,
+		MatchIndex: snap.Metadata.Index,
+	})
+}
+
+func (r *raftCore) handleInstallSnapshotResp(m Message) {
+	if m.Term > r.term {
+		r.becomeFollower(m.Term, 0)
+		return
+	}
+	if r.role != RoleLeader || m.Term < r.term {
+		return
+	}
+
+	if m.Success {
+		if m.MatchIndex > r.matchIndex[m.From] {
+			r.matchIndex[m.From] = m.MatchIndex
+		}
+		if r.matchIndex[m.From]+1 > r.nextIndex[m.From] {
+			r.nextIndex[m.From] = r.matchIndex[m.From] + 1
+		}
+		if r.maybeAdvanceCommit() {
+			r.bcastAppend()
+			return
+		}
+		if r.nextIndex[m.From] <= r.log.lastIndex() {
+			r.sendAppend(m.From)
+		}
+		return
+	}
+
+	// Retry on next heartbeat if the snapshot was rejected.
+	r.nextIndex[m.From] = r.matchIndex[m.From] + 1
 }
 
 func (r *raftCore) bcastAppend() {
@@ -574,15 +682,31 @@ func (r *raftCore) sendAppend(to NodeID) {
 	if next < 1 {
 		next = 1
 	}
+	first := r.log.firstIndex()
+	if next < first {
+		r.sendSnapshot(to)
+		return
+	}
+
 	prevIdx := next - 1
 	prevTerm, err := r.log.term(prevIdx)
+	if errors.Is(err, ErrCompacted) {
+		r.sendSnapshot(to)
+		return
+	}
 	if err != nil {
 		return
 	}
+
 	ents, err := r.log.entriesFrom(next, r.maxEntriesPerMsg)
+	if errors.Is(err, ErrCompacted) {
+		r.sendSnapshot(to)
+		return
+	}
 	if err != nil {
 		return
 	}
+
 	r.send(Message{
 		Type:         MsgAppendEntries,
 		To:           to,
@@ -594,21 +718,36 @@ func (r *raftCore) sendAppend(to NodeID) {
 	})
 }
 
-// maybeAdvanceCommit checks whether a quorum has replicated an entry from the
-// current term at an index greater than commitIndex (Raft section 5.4.2).
-// Returns true if commitIndex increased.
+func (r *raftCore) sendSnapshot(to NodeID) {
+	snap, err := r.log.snapshot()
+	if err != nil || snap.IsEmpty() {
+		return
+	}
+	cp := snap.Clone()
+	r.send(Message{
+		Type:     MsgInstallSnapshot,
+		To:       to,
+		Term:     r.term,
+		Snapshot: &cp,
+	})
+	// Advance nextIndex past the snapshot so we do not spam snapshots on every
+	// tick. If the snapshot is dropped, the follower will reject the next
+	// AppendEntries with ConflictIndex < firstIndex, triggering a resend.
+	r.nextIndex[to] = snap.Metadata.Index + 1
+}
+
 func (r *raftCore) maybeAdvanceCommit() bool {
 	matches := make([]uint64, 0, len(r.peers))
 	for _, peer := range r.peers {
 		matches = append(matches, r.matchIndex[peer])
 	}
 	slices.Sort(matches)
-	// The (len(peers) - quorum)-th element in sorted ascending order is the
-	// largest index replicated on at least quorum nodes.
 	n := matches[len(matches)-r.quorum()]
-	if n > r.log.committed && r.log.mustTerm(n) == r.term {
-		r.log.committed = n
-		return true
+	if n > r.log.committed {
+		if t, err := r.log.term(n); err == nil && t == r.term {
+			r.log.committed = n
+			return true
+		}
 	}
 	return false
 }

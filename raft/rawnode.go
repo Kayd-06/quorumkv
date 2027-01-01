@@ -57,13 +57,16 @@ func (rn *RawNode) Status() Status {
 }
 
 // HasReady reports whether there is pending state to persist, messages to send,
-// or committed entries to apply.
+// a snapshot to install, or committed entries to apply.
 func (rn *RawNode) HasReady() bool {
 	r := rn.raft
 	if r.softState() != rn.prevSoftState {
 		return true
 	}
 	if r.hardState() != rn.prevHardState {
+		return true
+	}
+	if r.log.pendingSnapshot != nil {
 		return true
 	}
 	if len(r.log.unstable) > 0 {
@@ -78,14 +81,18 @@ func (rn *RawNode) HasReady() bool {
 	return false
 }
 
-// Ready returns the current set of state updates, entries, and messages for
-// the caller to persist, transmit, and apply. Callers must invoke Advance(rd)
-// once processing completes.
+// Ready returns the current set of state updates, entries, snapshot, and
+// messages for the caller to persist, transmit, and apply. Callers must invoke
+// Advance(rd) once processing completes.
 func (rn *RawNode) Ready() Ready {
 	r := rn.raft
 	rd := Ready{
 		Entries:          r.log.unstableEntries(),
 		CommittedEntries: r.log.nextCommittedEntries(),
+	}
+
+	if r.log.pendingSnapshot != nil {
+		rd.Snapshot = r.log.pendingSnapshot.Clone()
 	}
 
 	if ss := r.softState(); ss != rn.prevSoftState {
@@ -98,8 +105,8 @@ func (rn *RawNode) Ready() Ready {
 		rd.HardState = hs
 	}
 
-	// MustSync is true whenever durable state (Term, Vote, or log Entries) changed.
-	if hs.Term != rn.prevHardState.Term || hs.Vote != rn.prevHardState.Vote || len(rd.Entries) > 0 {
+	// MustSync is true whenever durable state (Term, Vote, Commit, Entries, or Snapshot) changed.
+	if hs != rn.prevHardState || len(rd.Entries) > 0 || !rd.Snapshot.IsEmpty() {
 		rd.MustSync = true
 	}
 
@@ -119,6 +126,12 @@ func (rn *RawNode) Advance(rd Ready) {
 	}
 	if !rd.HardState.IsEmpty() {
 		rn.prevHardState = rd.HardState
+	}
+	if !rd.Snapshot.IsEmpty() {
+		rn.raft.log.stableSnapTo(rd.Snapshot.Metadata.Index)
+		if rd.Snapshot.Metadata.Index > rn.raft.log.applied {
+			rn.raft.log.appliedTo(rd.Snapshot.Metadata.Index)
+		}
 	}
 	if n := len(rd.Entries); n > 0 {
 		last := rd.Entries[n-1]

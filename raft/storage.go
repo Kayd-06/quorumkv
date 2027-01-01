@@ -5,32 +5,48 @@ import (
 	"sync"
 )
 
-// Storage is the pluggable persistence interface for Raft's durable state and log.
-// Implementations must be safe to read after a simulated crash/restart.
+// Storage is the pluggable persistence interface for Raft's durable state, log,
+// and snapshots. Implementations must be safe to reload after a crash/restart.
 type Storage interface {
-	// InitialState returns the persisted term and vote.
-	InitialState() (PersistentState, error)
-	// SetPersistentState durably saves the current term and vote.
-	SetPersistentState(st PersistentState) error
+	// InitialState returns the persisted HardState (Term, Vote, Commit).
+	InitialState() (HardState, error)
+	// SetHardState durably saves the current HardState.
+	SetHardState(st HardState) error
+	// Save durably persists HardState (if non-empty) and log entries in a single
+	// batched write/sync operation.
+	Save(st HardState, entries []Entry) error
 	// Entries returns a slice of log entries in the half-open range [lo, hi).
 	Entries(lo, hi uint64) ([]Entry, error)
 	// Term returns the term of the entry at index i.
 	Term(i uint64) (uint64, error)
-	// FirstIndex returns the index of the first available entry (1 for an empty log).
+	// FirstIndex returns the index of the first available entry (snapIndex + 1).
 	FirstIndex() (uint64, error)
-	// LastIndex returns the index of the last available entry (0 for an empty log).
+	// LastIndex returns the index of the last available entry (snapIndex if log is empty).
 	LastIndex() (uint64, error)
 	// Append persists entries to the log, truncating any conflicting suffix if
 	// entries[0].Index <= LastIndex().
 	Append(entries []Entry) error
+	// Snapshot returns the most recently persisted Snapshot (empty if none).
+	Snapshot() (Snapshot, error)
+	// SaveSnapshot persists a local snapshot taken at an applied index without
+	// discarding log entries after snap.Metadata.Index.
+	SaveSnapshot(snap Snapshot) error
+	// ApplySnapshot persists an incoming snapshot from a leader and resets the
+	// log base to snap.Metadata.Index (discarding obsolete log entries).
+	ApplySnapshot(snap Snapshot) error
+	// Compact discards log entries strictly before compactIndex, keeping
+	// compactIndex as the anchor entry for PrevLogTerm lookups.
+	Compact(compactIndex uint64) error
 }
 
-// MemoryStorage is an in-memory Storage implementation suitable for testing
+// MemoryStorage is an in-memory Storage implementation suitable for unit tests
 // and deterministic simulation. It is safe for concurrent use.
 type MemoryStorage struct {
-	mu    sync.RWMutex
-	state PersistentState
-	// ents[0] is a dummy entry with Index == offset (0 initially) and Term == 0.
+	mu       sync.RWMutex
+	state    HardState
+	snapshot Snapshot
+	// ents[0] is a dummy anchor entry with Index == snapshot.Metadata.Index and
+	// Term == snapshot.Metadata.Term.
 	ents []Entry
 }
 
@@ -41,19 +57,54 @@ func NewMemoryStorage() *MemoryStorage {
 	}
 }
 
+// Clone returns a deep copy of MemoryStorage (useful for simulated-disk durability).
+func (ms *MemoryStorage) Clone() *MemoryStorage {
+	ms.mu.RLock()
+	defer ms.mu.RUnlock()
+	ents := make([]Entry, len(ms.ents))
+	for i, e := range ms.ents {
+		ents[i] = e.Clone()
+	}
+	return &MemoryStorage{
+		state:    ms.state,
+		snapshot: ms.snapshot.Clone(),
+		ents:     ents,
+	}
+}
+
 // InitialState implements Storage.
-func (ms *MemoryStorage) InitialState() (PersistentState, error) {
+func (ms *MemoryStorage) InitialState() (HardState, error) {
 	ms.mu.RLock()
 	defer ms.mu.RUnlock()
 	return ms.state, nil
 }
 
-// SetPersistentState implements Storage.
-func (ms *MemoryStorage) SetPersistentState(st PersistentState) error {
+// SetHardState implements Storage.
+func (ms *MemoryStorage) SetHardState(st HardState) error {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
 	ms.state = st
 	return nil
+}
+
+// SetPersistentState is a convenience helper setting Term and Vote while
+// preserving Commit.
+func (ms *MemoryStorage) SetPersistentState(st PersistentState) error {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	ms.state.Term = st.Term
+	ms.state.Vote = st.Vote
+	return nil
+}
+
+// Save implements Storage.
+func (ms *MemoryStorage) Save(st HardState, entries []Entry) error {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if !st.IsEmpty() {
+		ms.state = st
+	}
+	return ms.appendLocked(entries)
 }
 
 // FirstIndex implements Storage.
@@ -109,18 +160,20 @@ func (ms *MemoryStorage) Entries(lo, hi uint64) ([]Entry, error) {
 
 // Append implements Storage.
 func (ms *MemoryStorage) Append(entries []Entry) error {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	return ms.appendLocked(entries)
+}
+
+func (ms *MemoryStorage) appendLocked(entries []Entry) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	ms.mu.Lock()
-	defer ms.mu.Unlock()
-
 	first := ms.ents[0].Index + 1
 	last := ms.ents[0].Index + uint64(len(ms.ents)) - 1
 	inFirst := entries[0].Index
 	inLast := entries[len(entries)-1].Index
 
-	// Verify contiguity of incoming entries.
 	for i := 1; i < len(entries); i++ {
 		if entries[i].Index != entries[i-1].Index+1 {
 			return fmt.Errorf("raft: non-contiguous entries at %d and %d", entries[i-1].Index, entries[i].Index)
@@ -138,7 +191,6 @@ func (ms *MemoryStorage) Append(entries []Entry) error {
 	offset := inFirst - ms.ents[0].Index
 	switch {
 	case offset < uint64(len(ms.ents)):
-		// Truncate conflicting suffix and append.
 		ms.ents = append([]Entry(nil), ms.ents[:offset]...)
 		for _, e := range entries {
 			ms.ents = append(ms.ents, e.Clone())
@@ -153,8 +205,67 @@ func (ms *MemoryStorage) Append(entries []Entry) error {
 	return nil
 }
 
-// AllEntries returns a deep copy of all stored entries starting from index 1.
-// Useful for invariant verification in tests and simulation.
+// Snapshot implements Storage.
+func (ms *MemoryStorage) Snapshot() (Snapshot, error) {
+	ms.mu.RLock()
+	defer ms.mu.RUnlock()
+	return ms.snapshot.Clone(), nil
+}
+
+// SaveSnapshot implements Storage.
+func (ms *MemoryStorage) SaveSnapshot(snap Snapshot) error {
+	if snap.IsEmpty() {
+		return nil
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if snap.Metadata.Index <= ms.snapshot.Metadata.Index {
+		return ErrSnapOutOfDate
+	}
+	ms.snapshot = snap.Clone()
+	return nil
+}
+
+// ApplySnapshot implements Storage.
+func (ms *MemoryStorage) ApplySnapshot(snap Snapshot) error {
+	if snap.IsEmpty() {
+		return nil
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if snap.Metadata.Index <= ms.ents[0].Index {
+		return ErrSnapOutOfDate
+	}
+	ms.snapshot = snap.Clone()
+	ms.ents = []Entry{{Index: snap.Metadata.Index, Term: snap.Metadata.Term}}
+	if ms.state.Commit < snap.Metadata.Index {
+		ms.state.Commit = snap.Metadata.Index
+	}
+	return nil
+}
+
+// Compact implements Storage.
+func (ms *MemoryStorage) Compact(compactIndex uint64) error {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	offset := ms.ents[0].Index
+	if compactIndex <= offset {
+		return ErrCompacted
+	}
+	last := offset + uint64(len(ms.ents)) - 1
+	if compactIndex > last {
+		return fmt.Errorf("raft: compact %d is out of bound lastindex(%d)", compactIndex, last)
+	}
+	i := compactIndex - offset
+	ents := make([]Entry, 1, uint64(len(ms.ents))-i)
+	ents[0] = Entry{Index: ms.ents[i].Index, Term: ms.ents[i].Term}
+	ents = append(ents, ms.ents[i+1:]...)
+	ms.ents = ents
+	return nil
+}
+
+// AllEntries returns a deep copy of all currently retained (non-compacted)
+// entries starting from FirstIndex().
 func (ms *MemoryStorage) AllEntries() []Entry {
 	ms.mu.RLock()
 	defer ms.mu.RUnlock()

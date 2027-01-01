@@ -7,7 +7,7 @@ import (
 
 // Node wraps a RawNode with a single background loop that persists Ready state
 // to Storage, delivers outbound messages via Transport, and publishes committed
-// normal entries to an ApplyCh channel.
+// normal entries and installed snapshots to an ApplyCh channel.
 type Node struct {
 	rn        *RawNode
 	storage   Storage
@@ -51,8 +51,9 @@ func StartNode(cfg Config, transport Transport) (*Node, error) {
 	return n, nil
 }
 
-// ApplyCh returns the channel on which committed client commands are delivered
-// in exact log order. The channel is closed when the Node stops.
+// ApplyCh returns the channel on which committed client commands and installed
+// snapshots are delivered in exact log order. The channel is closed when the
+// Node stops.
 func (n *Node) ApplyCh() <-chan ApplyMsg {
 	return n.applyCh
 }
@@ -157,24 +158,34 @@ func (n *Node) run() {
 func (n *Node) processReady() bool {
 	rd := n.rn.Ready()
 
-	if rd.MustSync {
-		if !rd.HardState.IsEmpty() {
-			if err := n.storage.SetPersistentState(PersistentState{
-				Term: rd.HardState.Term,
-				Vote: rd.HardState.Vote,
-			}); err != nil {
-				panic(err)
-			}
+	if !rd.Snapshot.IsEmpty() {
+		if err := n.storage.ApplySnapshot(rd.Snapshot); err != nil && err != ErrSnapOutOfDate {
+			panic(err)
 		}
-		if len(rd.Entries) > 0 {
-			if err := n.storage.Append(rd.Entries); err != nil {
-				panic(err)
-			}
+	}
+
+	if rd.MustSync && (!rd.HardState.IsEmpty() || len(rd.Entries) > 0) {
+		if err := n.storage.Save(rd.HardState, rd.Entries); err != nil {
+			panic(err)
 		}
 	}
 
 	if len(rd.Messages) > 0 && n.transport != nil {
 		n.transport.Send(rd.Messages)
+	}
+
+	if !rd.Snapshot.IsEmpty() {
+		msg := ApplyMsg{
+			SnapshotValid: true,
+			Snapshot:      rd.Snapshot.Data,
+			SnapshotTerm:  rd.Snapshot.Metadata.Term,
+			SnapshotIndex: rd.Snapshot.Metadata.Index,
+		}
+		select {
+		case n.applyCh <- msg:
+		case <-n.stopCh:
+			return false
+		}
 	}
 
 	for _, e := range rd.CommittedEntries {

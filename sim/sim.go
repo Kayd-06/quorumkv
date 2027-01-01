@@ -2,31 +2,44 @@ package sim
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
+	"path/filepath"
 	"slices"
 
 	"github.com/Kayd-06/quorumkv/raft"
+	"github.com/Kayd-06/quorumkv/wal"
 )
 
 // Config controls a deterministic Raft cluster simulation.
 type Config struct {
-	Seed                int64
-	NumNodes            int
-	ElectionTick        int
-	HeartbeatTick       int
-	MaxEntriesPerMsg    int
-	PreVote             bool
-	DropRate            float64 // Probability [0,1] of dropping any sent message
-	DuplicateRate       float64 // Probability [0,1] of duplicating a sent message
-	MinDelay            int     // Minimum delivery delay in ticks (>= 0)
-	MaxDelay            int     // Maximum delivery delay in ticks (>= MinDelay)
-	PartitionProb       float64 // Per-tick probability of injecting a partition
-	HealProb            float64 // Per-tick probability of healing all partitions
-	CrashProb           float64 // Per-tick probability of crashing a random live node
-	RestartProb         float64 // Per-tick probability of restarting a crashed node
+	Seed                   int64
+	NumNodes               int
+	ElectionTick           int
+	HeartbeatTick          int
+	MaxEntriesPerMsg       int
+	PreVote                bool
+	DropRate               float64 // Probability [0,1] of dropping any sent message
+	DuplicateRate          float64 // Probability [0,1] of duplicating a sent message
+	MinDelay               int     // Minimum delivery delay in ticks (>= 0)
+	MaxDelay               int     // Maximum delivery delay in ticks (>= MinDelay)
+	PartitionProb          float64 // Per-tick probability of injecting a partition
+	HealProb               float64 // Per-tick probability of healing all partitions
+	CrashProb              float64 // Per-tick probability of crashing a random live node
+	RestartProb            float64 // Per-tick probability of restarting a crashed node
+	LoseUnsyncedProb       float64 // Probability of crashing mid-persist (losing unsynced writes) before sending Ready messages
+	CompactEvery           uint64  // Automatically snapshot & compact every N applied entries (0 disables)
 	AsymmetricPartition    bool    // Allow unidirectional network partitions
 	DisableInvariantChecks bool    // Disable per-step O(N^2) invariant checks (for throughput benchmarks only)
+
+	// Optional real on-disk WAL backing (for disk crash-recovery tests).
+	UseDiskWAL     bool
+	WALDir         string
+	WALSegmentSize int64
+	WALSync        bool
 }
 
 // DefaultConfig returns a balanced fault-injection configuration for a given seed.
@@ -46,6 +59,8 @@ func DefaultConfig(seed int64, numNodes int) Config {
 		HealProb:            0.08,
 		CrashProb:           0.01,
 		RestartProb:         0.08,
+		LoseUnsyncedProb:    0.02,
+		CompactEvery:        12,
 		AsymmetricPartition: true,
 	}
 }
@@ -63,30 +78,38 @@ type committedRecord struct {
 
 // Stats summarizes a simulation run.
 type Stats struct {
-	Ticks            int
-	Steps            int
-	MessagesSent     int
-	MessagesDelivered int
-	MessagesDropped  int
-	MessagesDuped    int
-	Partitions       int
-	Crashes          int
-	Restarts         int
-	Proposals        int
-	CommittedEntries int
+	Ticks              int
+	Steps              int
+	MessagesSent       int
+	MessagesDelivered  int
+	MessagesDropped    int
+	MessagesDuped      int
+	Partitions         int
+	Crashes            int
+	Restarts           int
+	UnsyncedLosses     int
+	Compactions        int
+	SnapshotsSent      int
+	SnapshotsInstalled int
+	Proposals          int
+	CommittedEntries   int
 }
 
 // Cluster is a deterministic, single-threaded Raft cluster simulator with
-// seeded fault injection and per-step Raft invariant verification.
+// seeded fault injection, snapshots/compaction, simulated or on-disk WAL
+// storage, and per-step Raft invariant verification.
 type Cluster struct {
 	cfg   Config
 	rng   *rand.Rand
 	peers []raft.NodeID
 
 	nodes       map[raft.NodeID]*raft.RawNode
-	storages    map[raft.NodeID]*raft.MemoryStorage
+	storages    map[raft.NodeID]raft.Storage
+	simDisks    map[raft.NodeID]*SimulatedDisk
+	walStores   map[raft.NodeID]*wal.Store
 	crashed     map[raft.NodeID]bool
 	lastApplied map[raft.NodeID]uint64
+	smDigest    map[raft.NodeID][32]byte
 
 	// blocked[from][to] == true drops traffic from -> to.
 	blocked map[raft.NodeID]map[raft.NodeID]bool
@@ -101,6 +124,7 @@ type Cluster struct {
 	committed          map[uint64]committedRecord
 	committedWatermark uint64
 	appliedGlobal      map[uint64]raft.Entry
+	digestByIndex      map[uint64][32]byte
 }
 
 // NewCluster initializes a deterministic simulated cluster.
@@ -129,21 +153,28 @@ func NewCluster(cfg Config) (*Cluster, error) {
 		rng:           rng,
 		peers:         peers,
 		nodes:         make(map[raft.NodeID]*raft.RawNode, cfg.NumNodes),
-		storages:      make(map[raft.NodeID]*raft.MemoryStorage, cfg.NumNodes),
+		storages:      make(map[raft.NodeID]raft.Storage, cfg.NumNodes),
+		simDisks:      make(map[raft.NodeID]*SimulatedDisk, cfg.NumNodes),
+		walStores:     make(map[raft.NodeID]*wal.Store, cfg.NumNodes),
 		crashed:       make(map[raft.NodeID]bool, cfg.NumNodes),
 		lastApplied:   make(map[raft.NodeID]uint64, cfg.NumNodes),
+		smDigest:      make(map[raft.NodeID][32]byte, cfg.NumNodes),
 		blocked:       make(map[raft.NodeID]map[raft.NodeID]bool, cfg.NumNodes),
 		leaderByTerm:  make(map[uint64]raft.NodeID),
 		committed:     make(map[uint64]committedRecord),
 		appliedGlobal: make(map[uint64]raft.Entry),
+		digestByIndex: make(map[uint64][32]byte),
 	}
 
 	for _, id := range peers {
 		c.blocked[id] = make(map[raft.NodeID]bool, cfg.NumNodes)
-		st := raft.NewMemoryStorage()
-		c.storages[id] = st
-		rn, err := c.newRawNode(id, st)
+		if err := c.openNodeStorage(id); err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+		rn, err := c.newRawNode(id, c.storages[id])
 		if err != nil {
+			_ = c.Close()
 			return nil, err
 		}
 		c.nodes[id] = rn
@@ -152,7 +183,44 @@ func NewCluster(cfg Config) (*Cluster, error) {
 	return c, nil
 }
 
-func (c *Cluster) newRawNode(id raft.NodeID, st *raft.MemoryStorage) (*raft.RawNode, error) {
+// Close closes any open on-disk WAL stores.
+func (c *Cluster) Close() error {
+	var firstErr error
+	for id, ws := range c.walStores {
+		if ws != nil {
+			if err := ws.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			c.walStores[id] = nil
+		}
+	}
+	return firstErr
+}
+
+func (c *Cluster) openNodeStorage(id raft.NodeID) error {
+	if c.cfg.UseDiskWAL {
+		opts := wal.DefaultOptions()
+		opts.Sync = c.cfg.WALSync
+		opts.GroupCommit = false
+		if c.cfg.WALSegmentSize > 0 {
+			opts.SegmentSize = c.cfg.WALSegmentSize
+		}
+		dir := filepath.Join(c.cfg.WALDir, fmt.Sprintf("node-%d", id))
+		ws, err := wal.Open(dir, opts)
+		if err != nil {
+			return err
+		}
+		c.walStores[id] = ws
+		c.storages[id] = ws
+		return nil
+	}
+	d := NewSimulatedDisk()
+	c.simDisks[id] = d
+	c.storages[id] = d
+	return nil
+}
+
+func (c *Cluster) newRawNode(id raft.NodeID, st raft.Storage) (*raft.RawNode, error) {
 	nodeRng := rand.New(rand.NewSource(c.rng.Int63()))
 	return raft.NewRawNode(raft.Config{
 		ID:               id,
@@ -193,8 +261,8 @@ func (c *Cluster) NodeStatus(id raft.NodeID) (raft.Status, bool) {
 	return c.nodes[id].Status(), true
 }
 
-// Storage returns the durable MemoryStorage for node id.
-func (c *Cluster) Storage(id raft.NodeID) *raft.MemoryStorage {
+// Storage returns the underlying raft.Storage for node id.
+func (c *Cluster) Storage(id raft.NodeID) raft.Storage {
 	return c.storages[id]
 }
 
@@ -225,7 +293,7 @@ func (c *Cluster) Propose(id raft.NodeID, data []byte) error {
 		return err
 	}
 	c.stats.Proposals++
-	if err := c.drainNode(id); err != nil {
+	if err := c.drainNode(id, false); err != nil {
 		return err
 	}
 	return c.checkInvariants()
@@ -238,6 +306,53 @@ func (c *Cluster) ProposeToLeader(data []byte) error {
 		return raft.ErrNotLeader
 	}
 	return c.Propose(lead, data)
+}
+
+// CompactNode manually triggers a snapshot and log compaction on node id at
+// its current lastApplied index.
+func (c *Cluster) CompactNode(id raft.NodeID) error {
+	if c.crashed[id] {
+		return raft.ErrStopped
+	}
+	idx := c.lastApplied[id]
+	if idx == 0 {
+		return nil
+	}
+	st := c.storages[id]
+	snap, err := st.Snapshot()
+	if err != nil {
+		return err
+	}
+	if idx <= snap.Metadata.Index {
+		return nil
+	}
+	term, err := st.Term(idx)
+	if err != nil {
+		return err
+	}
+	d := c.smDigest[id]
+	newSnap := raft.Snapshot{
+		Metadata: raft.SnapshotMetadata{
+			Index:     idx,
+			Term:      term,
+			ConfState: raft.ConfState{Voters: c.Peers()},
+		},
+		Data: append([]byte(nil), d[:]...),
+	}
+	if err := st.SaveSnapshot(newSnap); err != nil {
+		if errors.Is(err, raft.ErrSnapOutOfDate) {
+			return nil
+		}
+		return err
+	}
+	if err := st.Compact(idx); err != nil {
+		if errors.Is(err, raft.ErrCompacted) {
+			return nil
+		}
+		return err
+	}
+	c.stats.Compactions++
+	return nil
 }
 
 // BlockLink drops all traffic from -> to (unidirectional).
@@ -278,8 +393,8 @@ func (c *Cluster) HealAll() {
 	}
 }
 
-// Crash stops node id, discarding its volatile state while preserving its
-// durable MemoryStorage.
+// Crash stops node id, discarding its volatile state while preserving durable
+// storage (closing the WAL file when UseDiskWAL is enabled).
 func (c *Cluster) Crash(id raft.NodeID) {
 	if c.crashed[id] {
 		return
@@ -287,23 +402,50 @@ func (c *Cluster) Crash(id raft.NodeID) {
 	c.crashed[id] = true
 	c.nodes[id] = nil
 	c.lastApplied[id] = 0
+	c.smDigest[id] = [32]byte{}
+	if c.cfg.UseDiskWAL && c.walStores[id] != nil {
+		_ = c.walStores[id].Close()
+		c.walStores[id] = nil
+		c.storages[id] = nil
+	}
 	c.stats.Crashes++
 }
 
-// Restart brings a crashed node back online from its durable MemoryStorage.
+// Restart brings a crashed node back online by reloading its durable storage
+// (reopening the on-disk WAL if UseDiskWAL is enabled).
 func (c *Cluster) Restart(id raft.NodeID) error {
 	if !c.crashed[id] {
 		return nil
 	}
-	rn, err := c.newRawNode(id, c.storages[id])
+	if c.cfg.UseDiskWAL {
+		if err := c.openNodeStorage(id); err != nil {
+			return err
+		}
+	}
+	st := c.storages[id]
+	snap, err := st.Snapshot()
+	if err != nil {
+		return err
+	}
+	rn, err := c.newRawNode(id, st)
 	if err != nil {
 		return err
 	}
 	c.nodes[id] = rn
 	c.crashed[id] = false
-	c.lastApplied[id] = 0
+	if !snap.IsEmpty() {
+		c.lastApplied[id] = snap.Metadata.Index
+		var d [32]byte
+		copy(d[:], snap.Data)
+		c.smDigest[id] = d
+	} else {
+		c.lastApplied[id] = 0
+		c.smDigest[id] = [32]byte{}
+	}
 	c.stats.Restarts++
-	return nil
+	// Drain any already-committed entries from HardState.Commit so the restarted
+	// node replays its state machine up to its persisted commit index.
+	return c.drainNode(id, false)
 }
 
 // RestartAll brings all crashed nodes back online.
@@ -316,24 +458,19 @@ func (c *Cluster) RestartAll() error {
 	return nil
 }
 
-// Step advances the simulation by one logical tick:
-//  1. Delivers all messages scheduled for the current tick (checking invariants after each).
-//  2. Ticks every live node (checking invariants after each).
-//  3. Optionally injects random faults according to Config.
+// Step advances the simulation by one logical tick.
 func (c *Cluster) Step(injectFaults bool) error {
-	// 1. Deliver all due messages in deterministic order.
-	if err := c.deliverDueMessages(); err != nil {
+	if err := c.deliverDueMessages(injectFaults); err != nil {
 		return err
 	}
 
-	// 2. Tick all live nodes in deterministic peer order.
 	for _, id := range c.peers {
 		if c.crashed[id] {
 			continue
 		}
 		c.nodes[id].Tick()
 		c.stats.Steps++
-		if err := c.drainNode(id); err != nil {
+		if err := c.drainNode(id, injectFaults); err != nil {
 			return err
 		}
 		if err := c.checkInvariants(); err != nil {
@@ -341,12 +478,10 @@ func (c *Cluster) Step(injectFaults bool) error {
 		}
 	}
 
-	// 3. Deliver any zero-delay messages produced during ticks.
-	if err := c.deliverDueMessages(); err != nil {
+	if err := c.deliverDueMessages(injectFaults); err != nil {
 		return err
 	}
 
-	// 4. Random fault injection.
 	if injectFaults {
 		if err := c.maybeInjectFaults(); err != nil {
 			return err
@@ -368,8 +503,7 @@ func (c *Cluster) RunTicks(n int, injectFaults bool) error {
 	return nil
 }
 
-// RunUntilLeader heals nothing and runs up to maxTicks until a live leader exists.
-// Returns the ticks elapsed and the leader ID (or 0 if none elected).
+// RunUntilLeader runs up to maxTicks without faults until a live leader exists.
 func (c *Cluster) RunUntilLeader(maxTicks int) (int, raft.NodeID, error) {
 	for i := range maxTicks {
 		if err := c.Step(false); err != nil {
@@ -411,9 +545,7 @@ func (c *Cluster) allLiveAppliedAtLeast(target uint64) bool {
 	return true
 }
 
-func (c *Cluster) deliverDueMessages() error {
-	// Loop because zero-delay responses may become due at the same tick.
-	// Cap iterations per tick to guard against infinite zero-delay loops.
+func (c *Cluster) deliverDueMessages(injectFaults bool) error {
 	for iter := 0; iter < 10000; iter++ {
 		idx := -1
 		for i, env := range c.queue {
@@ -438,7 +570,7 @@ func (c *Cluster) deliverDueMessages() error {
 		c.nodes[env.msg.To].Step(env.msg)
 		c.stats.Steps++
 		c.stats.MessagesDelivered++
-		if err := c.drainNode(env.msg.To); err != nil {
+		if err := c.drainNode(env.msg.To, injectFaults); err != nil {
 			return err
 		}
 		if err := c.checkInvariants(); err != nil {
@@ -448,37 +580,78 @@ func (c *Cluster) deliverDueMessages() error {
 	return fmt.Errorf("sim(seed=%d,tick=%d): exceeded max zero-delay message iterations", c.cfg.Seed, c.tick)
 }
 
-func (c *Cluster) drainNode(id raft.NodeID) error {
+func (c *Cluster) liveCount() int {
+	n := 0
+	for _, id := range c.peers {
+		if !c.crashed[id] {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *Cluster) drainNode(id raft.NodeID, injectFaults bool) error {
 	rn := c.nodes[id]
 	if rn == nil || !rn.HasReady() {
 		return nil
 	}
 	rd := rn.Ready()
+	st := c.storages[id]
 
-	// 1. Persist durable state BEFORE sending messages or applying entries.
-	if rd.MustSync {
-		if !rd.HardState.IsEmpty() {
-			if err := c.storages[id].SetPersistentState(raft.PersistentState{
-				Term: rd.HardState.Term,
-				Vote: rd.HardState.Vote,
-			}); err != nil {
-				return err
+	// Simulated "lose unsynced writes" crash fault:
+	// Writes go to the volatile layer, then the node crashes BEFORE Sync()
+	// completes and BEFORE any outbound messages from this Ready are sent.
+	// Raft safety must hold across this fault!
+	if injectFaults && !c.cfg.UseDiskWAL && c.cfg.LoseUnsyncedProb > 0 && rd.MustSync && c.liveCount() > 1 {
+		if c.rng.Float64() < c.cfg.LoseUnsyncedProb {
+			disk := c.simDisks[id]
+			if !rd.HardState.IsEmpty() || len(rd.Entries) > 0 {
+				_ = disk.SaveUnsynced(rd.HardState, rd.Entries)
 			}
+			disk.DropUnsynced()
+			c.Crash(id)
+			c.stats.UnsyncedLosses++
+			return nil
 		}
-		if len(rd.Entries) > 0 {
-			if err := c.storages[id].Append(rd.Entries); err != nil {
-				return err
-			}
+	}
+
+	// 1. Persist snapshot (if any) and HardState + Entries BEFORE sending messages.
+	if !rd.Snapshot.IsEmpty() {
+		if err := st.ApplySnapshot(rd.Snapshot); err != nil && !errors.Is(err, raft.ErrSnapOutOfDate) {
+			return err
+		}
+	}
+	if rd.MustSync && (!rd.HardState.IsEmpty() || len(rd.Entries) > 0) {
+		if err := st.Save(rd.HardState, rd.Entries); err != nil {
+			return err
 		}
 	}
 
 	// 2. Enqueue outbound messages into the simulated network.
 	for _, m := range rd.Messages {
+		if m.Type == raft.MsgInstallSnapshot {
+			c.stats.SnapshotsSent++
+		}
 		c.enqueueMessage(m)
 	}
 
-	// 3. Record committed entries and check State Machine Safety immediately.
-	st := rn.Status()
+	// 3. Apply incoming snapshot (if any) and check snapshot State Machine Safety.
+	if !rd.Snapshot.IsEmpty() {
+		snap := rd.Snapshot
+		if want, ok := c.digestByIndex[snap.Metadata.Index]; ok {
+			if !bytes.Equal(want[:], snap.Data) {
+				return fmt.Errorf("sim(seed=%d,tick=%d): State Machine Safety violated on snapshot at index %d (node %d)",
+					c.cfg.Seed, c.tick, snap.Metadata.Index, id)
+			}
+		}
+		c.lastApplied[id] = snap.Metadata.Index
+		var d [32]byte
+		copy(d[:], snap.Data)
+		c.smDigest[id] = d
+		c.stats.SnapshotsInstalled++
+	}
+
+	// 4. Apply committed entries and check State Machine Safety.
 	for _, e := range rd.CommittedEntries {
 		expected := c.lastApplied[id] + 1
 		if e.Index != expected {
@@ -486,6 +659,7 @@ func (c *Cluster) drainNode(id raft.NodeID) error {
 				c.cfg.Seed, c.tick, id, e.Index, expected)
 		}
 		c.lastApplied[id] = e.Index
+		c.smDigest[id] = advanceDigest(c.smDigest[id], e)
 
 		if prev, ok := c.appliedGlobal[e.Index]; ok {
 			if prev.Term != e.Term || prev.Type != e.Type || !bytes.Equal(prev.Data, e.Data) {
@@ -494,31 +668,63 @@ func (c *Cluster) drainNode(id raft.NodeID) error {
 			}
 		} else {
 			c.appliedGlobal[e.Index] = e.Clone()
+			c.digestByIndex[e.Index] = c.smDigest[id]
 		}
 	}
 
-	// Track Leader Completeness commit records when a leader commits entries.
-	if st.Role == raft.RoleLeader && st.CommitIndex > c.committedWatermark {
-		for idx := c.committedWatermark + 1; idx <= st.CommitIndex; idx++ {
+	// 5. Track Leader Completeness commit records when a leader commits entries.
+	status := rn.Status()
+	if status.Role == raft.RoleLeader && status.CommitIndex > c.committedWatermark {
+		firstIdx, _ := st.FirstIndex()
+		start := c.committedWatermark + 1
+		if start < firstIdx {
+			start = firstIdx
+		}
+		for idx := start; idx <= status.CommitIndex; idx++ {
 			if _, ok := c.committed[idx]; ok {
 				continue
 			}
-			ents, err := c.storages[id].Entries(idx, idx+1)
+			ents, err := st.Entries(idx, idx+1)
 			if err != nil || len(ents) != 1 {
 				return fmt.Errorf("sim(seed=%d,tick=%d): leader %d missing committed entry %d in storage: %v",
 					c.cfg.Seed, c.tick, id, idx, err)
 			}
 			c.committed[idx] = committedRecord{
 				entry:      ents[0].Clone(),
-				commitTerm: st.Term,
+				commitTerm: status.Term,
 			}
 		}
-		c.committedWatermark = st.CommitIndex
+		c.committedWatermark = status.CommitIndex
 	}
 
-	// 4. Advance RawNode.
+	// 6. Advance RawNode.
 	rn.Advance(rd)
+
+	// 7. Trigger periodic snapshot & log compaction if configured.
+	if c.cfg.CompactEvery > 0 && c.lastApplied[id] > 0 {
+		snap, err := st.Snapshot()
+		if err == nil && c.lastApplied[id] >= snap.Metadata.Index+c.cfg.CompactEvery {
+			if err := c.CompactNode(id); err != nil {
+				return err
+			}
+		}
+	}
+
 	return nil
+}
+
+func advanceDigest(prev [32]byte, e raft.Entry) [32]byte {
+	h := sha256.New()
+	h.Write(prev[:])
+	var hdr [17]byte
+	binary.BigEndian.PutUint64(hdr[0:8], e.Index)
+	binary.BigEndian.PutUint64(hdr[8:16], e.Term)
+	hdr[16] = byte(e.Type)
+	h.Write(hdr[:])
+	h.Write(e.Data)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
 }
 
 func (c *Cluster) enqueueMessage(m raft.Message) {
@@ -559,15 +765,12 @@ func (c *Cluster) enqueueMessage(m raft.Message) {
 }
 
 func (c *Cluster) maybeInjectFaults() error {
-	// Heal partitions.
 	if c.cfg.HealProb > 0 && c.rng.Float64() < c.cfg.HealProb {
 		c.HealAll()
 	}
 
-	// Inject partition (symmetric or asymmetric).
 	if c.cfg.PartitionProb > 0 && c.rng.Float64() < c.cfg.PartitionProb && len(c.peers) >= 2 {
 		if c.cfg.AsymmetricPartition && c.rng.Float64() < 0.5 {
-			// Block a single directed link.
 			a := c.peers[c.rng.Intn(len(c.peers))]
 			b := c.peers[c.rng.Intn(len(c.peers))]
 			if a != b {
@@ -575,7 +778,6 @@ func (c *Cluster) maybeInjectFaults() error {
 				c.stats.Partitions++
 			}
 		} else {
-			// Symmetric partition isolating a non-empty strict subset.
 			k := 1 + c.rng.Intn(len(c.peers)-1)
 			perm := c.rng.Perm(len(c.peers))
 			groupA := make([]raft.NodeID, k)
@@ -586,7 +788,6 @@ func (c *Cluster) maybeInjectFaults() error {
 		}
 	}
 
-	// Restart a crashed node.
 	if c.cfg.RestartProb > 0 && c.rng.Float64() < c.cfg.RestartProb {
 		var down []raft.NodeID
 		for _, id := range c.peers {
@@ -602,7 +803,6 @@ func (c *Cluster) maybeInjectFaults() error {
 		}
 	}
 
-	// Crash a live node (keep at least 1 node live so simulation stays interesting).
 	if c.cfg.CrashProb > 0 && c.rng.Float64() < c.cfg.CrashProb {
 		var live []raft.NodeID
 		for _, id := range c.peers {
@@ -619,16 +819,14 @@ func (c *Cluster) maybeInjectFaults() error {
 	return nil
 }
 
-// checkInvariants verifies all four Raft safety properties after every step:
-//  1. Election Safety: at most one leader per term.
-//  2. Log Matching: matching (index, term) implies identical prefixes.
-//  3. Leader Completeness: committed entries appear in every leader of >= commitTerm.
-//  4. State Machine Safety: verified both on apply (in drainNode) and across committed logs.
+// checkInvariants verifies all four Raft safety properties after every step,
+// accounting for compacted logs and snapshots.
 func (c *Cluster) checkInvariants() error {
 	if c.cfg.DisableInvariantChecks {
 		return nil
 	}
-	// 1. Election Safety.
+
+	// 1. Election Safety: at most one leader per term across the entire run.
 	for _, id := range c.peers {
 		if c.crashed[id] {
 			continue
@@ -643,36 +841,83 @@ func (c *Cluster) checkInvariants() error {
 		}
 	}
 
-	// Snapshot all durable logs (including crashed nodes).
-	logs := make(map[raft.NodeID][]raft.Entry, len(c.peers))
+	// Gather log views for all nodes with open storage.
+	type nodeLogView struct {
+		first uint64
+		last  uint64
+		snap  raft.Snapshot
+		ents  map[uint64]raft.Entry
+	}
+	views := make(map[raft.NodeID]nodeLogView, len(c.peers))
 	for _, id := range c.peers {
-		logs[id] = c.storages[id].AllEntries()
+		st := c.storages[id]
+		if st == nil {
+			continue
+		}
+		first, err := st.FirstIndex()
+		if err != nil {
+			return err
+		}
+		last, err := st.LastIndex()
+		if err != nil {
+			return err
+		}
+		snap, err := st.Snapshot()
+		if err != nil {
+			return err
+		}
+		entMap := make(map[uint64]raft.Entry)
+		if last >= first {
+			slice, err := st.Entries(first, last+1)
+			if err != nil {
+				return err
+			}
+			for _, e := range slice {
+				entMap[e.Index] = e
+			}
+		}
+		views[id] = nodeLogView{first: first, last: last, snap: snap, ents: entMap}
 	}
 
-	// 2. Log Matching.
+	// 2. Log Matching across every pair of nodes over their overlapping
+	// non-compacted log range.
 	for i := 0; i < len(c.peers); i++ {
 		for j := i + 1; j < len(c.peers); j++ {
 			idA, idB := c.peers[i], c.peers[j]
-			logA, logB := logs[idA], logs[idB]
-			limit := min(len(logA), len(logB))
-			// Find the highest index where terms match, then verify all prior entries match.
-			matchedIdx := -1
-			for k := limit - 1; k >= 0; k-- {
-				if logA[k].Term == logB[k].Term {
-					matchedIdx = k
+			vA, okA := views[idA]
+			vB, okB := views[idB]
+			if !okA || !okB {
+				continue
+			}
+			lo := max(vA.first, vB.first)
+			hi := min(vA.last, vB.last)
+			if lo > hi {
+				continue
+			}
+			var matchedIdx uint64
+			for idx := hi; idx >= lo; idx-- {
+				if vA.ents[idx].Term == vB.ents[idx].Term {
+					matchedIdx = idx
+					break
+				}
+				if idx == lo {
 					break
 				}
 			}
-			for k := 0; k <= matchedIdx; k++ {
-				if logA[k].Term != logB[k].Term || logA[k].Type != logB[k].Type || !bytes.Equal(logA[k].Data, logB[k].Data) {
+			if matchedIdx == 0 {
+				continue
+			}
+			for idx := lo; idx <= matchedIdx; idx++ {
+				eA, eB := vA.ents[idx], vB.ents[idx]
+				if eA.Term != eB.Term || eA.Type != eB.Type || !bytes.Equal(eA.Data, eB.Data) {
 					return fmt.Errorf("sim(seed=%d,tick=%d): Log Matching violated between nodes %d and %d at index %d (matched at %d)",
-						c.cfg.Seed, c.tick, idA, idB, k+1, matchedIdx+1)
+						c.cfg.Seed, c.tick, idA, idB, idx, matchedIdx)
 				}
 			}
 		}
 	}
 
-	// 3. Leader Completeness.
+	// 3. Leader Completeness (accounting for snapshots/compaction).
 	for _, id := range c.peers {
 		if c.crashed[id] {
 			continue
@@ -681,18 +926,27 @@ func (c *Cluster) checkInvariants() error {
 		if st.Role != raft.RoleLeader {
 			continue
 		}
-		leaderLog := logs[id]
+		v := views[id]
 		for idx, rec := range c.committed {
 			if st.Term < rec.commitTerm {
 				continue
 			}
-			if int(idx) > len(leaderLog) {
+			if idx < v.first {
+				// Covered by leader's snapshot; if it equals the snapshot anchor,
+				// verify term matches.
+				if idx == v.snap.Metadata.Index && v.snap.Metadata.Term != rec.entry.Term {
+					return fmt.Errorf("sim(seed=%d,tick=%d): Leader Completeness violated at snapshot anchor %d on leader %d",
+						c.cfg.Seed, c.tick, idx, id)
+				}
+				continue
+			}
+			got, ok := v.ents[idx]
+			if !ok {
 				return fmt.Errorf("sim(seed=%d,tick=%d): Leader Completeness violated: leader %d (term %d) missing entry %d committed in term %d",
 					c.cfg.Seed, c.tick, id, st.Term, idx, rec.commitTerm)
 			}
-			got := leaderLog[idx-1]
 			if got.Term != rec.entry.Term || got.Type != rec.entry.Type || !bytes.Equal(got.Data, rec.entry.Data) {
-				return fmt.Errorf("sim(seed=%d,tick=%d): Leader Completeness violated: leader %d (term %d) has mismatched entry at %d",
+				return fmt.Errorf("sim(seed=%d,tick=%d): Leader Completeness violated: leader %d (term %d) mismatched entry at %d",
 					c.cfg.Seed, c.tick, id, st.Term, idx)
 			}
 		}
