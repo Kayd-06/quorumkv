@@ -63,7 +63,7 @@ jobs:
         run: go test -race -short -v -timeout 5m ./server/...
 
   sim-tests:
-    name: Deterministic Simulation (1,200 seeds + KV sim, race)
+    name: Deterministic Simulation (2,400+ seeds + KV sim, race)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -75,4 +75,4 @@ jobs:
           go-version-file: go.mod
 
       - name: Run simulation tests with race detector
-        run: go test -race -v -timeout 10m ./sim/...
+        run: go test -race -v -timeout 15m ./sim/...

@@ -91,6 +91,8 @@ type Stats struct {
 	Compactions        int
 	SnapshotsSent      int
 	SnapshotsInstalled int
+	ConfChanges        int
+	LeaderTransfers    int
 	Proposals          int
 	CommittedEntries   int
 }
@@ -99,9 +101,11 @@ type Stats struct {
 // seeded fault injection, snapshots/compaction, simulated or on-disk WAL
 // storage, and per-step Raft invariant verification.
 type Cluster struct {
-	cfg   Config
-	rng   *rand.Rand
-	peers []raft.NodeID
+	cfg          Config
+	rng          *rand.Rand
+	initialPeers []raft.NodeID
+	peers        []raft.NodeID
+	joining      map[raft.NodeID]bool
 
 	nodes       map[raft.NodeID]*raft.RawNode
 	storages    map[raft.NodeID]raft.Storage
@@ -124,6 +128,7 @@ type Cluster struct {
 	leaderByTerm       map[uint64]raft.NodeID
 	committed          map[uint64]committedRecord
 	committedWatermark uint64
+	committedConfIdx   uint64
 	appliedGlobal      map[uint64]raft.Entry
 	digestByIndex      map[uint64][32]byte
 }
@@ -149,10 +154,13 @@ func NewCluster(cfg Config) (*Cluster, error) {
 		peers[i] = raft.NodeID(i + 1)
 	}
 
+	initialPeers := slices.Clone(peers)
 	c := &Cluster{
 		cfg:           cfg,
 		rng:           rng,
+		initialPeers:  initialPeers,
 		peers:         peers,
+		joining:       make(map[raft.NodeID]bool),
 		nodes:         make(map[raft.NodeID]*raft.RawNode, cfg.NumNodes),
 		storages:      make(map[raft.NodeID]raft.Storage, cfg.NumNodes),
 		simDisks:      make(map[raft.NodeID]*SimulatedDisk, cfg.NumNodes),
@@ -224,16 +232,84 @@ func (c *Cluster) openNodeStorage(id raft.NodeID) error {
 
 func (c *Cluster) newRawNode(id raft.NodeID, st raft.Storage) (*raft.RawNode, error) {
 	nodeRng := rand.New(rand.NewSource(c.rng.Int63()))
-	return raft.NewRawNode(raft.Config{
+	rcfg := raft.Config{
 		ID:               id,
-		Peers:            c.peers,
 		ElectionTick:     c.cfg.ElectionTick,
 		HeartbeatTick:    c.cfg.HeartbeatTick,
 		MaxEntriesPerMsg: c.cfg.MaxEntriesPerMsg,
 		PreVote:          c.cfg.PreVote,
 		Storage:          st,
 		Rand:             nodeRng,
-	})
+	}
+	if c.joining[id] {
+		rcfg.Join = true
+	} else {
+		rcfg.Peers = c.initialPeers
+	}
+	return raft.NewRawNode(rcfg)
+}
+
+// AddJoiningNode spawns a new non-voting joining node in the simulated cluster.
+func (c *Cluster) AddJoiningNode(id raft.NodeID) error {
+	if _, exists := c.nodes[id]; exists {
+		return fmt.Errorf("sim: node %d already exists", id)
+	}
+	c.joining[id] = true
+	c.peers = append(c.peers, id)
+	c.blocked[id] = make(map[raft.NodeID]bool)
+	if err := c.openNodeStorage(id); err != nil {
+		return err
+	}
+	rn, err := c.newRawNode(id, c.storages[id])
+	if err != nil {
+		return err
+	}
+	c.nodes[id] = rn
+	return nil
+}
+
+// ProposeConfChange submits a single-server membership change to node id.
+func (c *Cluster) ProposeConfChange(id raft.NodeID, cc raft.ConfChange) error {
+	if c.crashed[id] {
+		return raft.ErrStopped
+	}
+	rn, ok := c.nodes[id]
+	if !ok {
+		return raft.ErrStopped
+	}
+	if _, _, err := rn.ProposeConfChange(cc); err != nil {
+		return err
+	}
+	c.stats.ConfChanges++
+	if err := c.drainNode(id, false); err != nil {
+		return err
+	}
+	return c.checkInvariants()
+}
+
+// TransferLeader initiates a TimeoutNow leadership transfer from id to target.
+func (c *Cluster) TransferLeader(id, target raft.NodeID) error {
+	if c.crashed[id] {
+		return raft.ErrStopped
+	}
+	rn, ok := c.nodes[id]
+	if !ok {
+		return raft.ErrStopped
+	}
+	if err := rn.TransferLeader(target); err != nil {
+		return err
+	}
+	c.stats.LeaderTransfers++
+	if err := c.drainNode(id, false); err != nil {
+		return err
+	}
+	return c.checkInvariants()
+}
+
+// Removed reports whether node id has committed a config removing itself.
+func (c *Cluster) Removed(id raft.NodeID) bool {
+	rn, ok := c.nodes[id]
+	return ok && rn != nil && rn.Removed()
 }
 
 // Peers returns all node IDs in the cluster.
@@ -355,7 +431,7 @@ func (c *Cluster) CompactNode(id raft.NodeID) error {
 		Metadata: raft.SnapshotMetadata{
 			Index:     idx,
 			Term:      term,
-			ConfState: raft.ConfState{Voters: c.Peers()},
+			ConfState: c.nodes[id].ConfStateAt(idx),
 		},
 		Data: append([]byte(nil), d[:]...),
 	}
@@ -554,8 +630,26 @@ func (c *Cluster) WaitAllCommitted(targetIndex uint64, maxTicks int) error {
 }
 
 func (c *Cluster) allLiveAppliedAtLeast(target uint64) bool {
+	lead := c.Leader()
+	var activeSet map[raft.NodeID]bool
+	if lead != 0 {
+		cs := c.nodes[lead].ConfState()
+		activeSet = make(map[raft.NodeID]bool, len(cs.Voters)+len(cs.Learners))
+		for _, id := range cs.Voters {
+			activeSet[id] = true
+		}
+		for _, id := range cs.Learners {
+			activeSet[id] = true
+		}
+	}
 	for _, id := range c.peers {
-		if c.crashed[id] {
+		if c.crashed[id] || c.Removed(id) {
+			continue
+		}
+		if activeSet != nil && !activeSet[id] {
+			continue
+		}
+		if c.joining[id] && c.lastApplied[id] == 0 && c.nodes[id].Status().CommitIndex == 0 {
 			continue
 		}
 		if c.lastApplied[id] < target {
@@ -713,6 +807,9 @@ func (c *Cluster) drainNode(id raft.NodeID, injectFaults bool) error {
 				entry:      ents[0].Clone(),
 				commitTerm: status.Term,
 			}
+			if ents[0].Type == raft.EntryConfChange && idx > c.committedConfIdx {
+				c.committedConfIdx = idx
+			}
 		}
 		c.committedWatermark = status.CommitIndex
 	}
@@ -815,7 +912,7 @@ func (c *Cluster) maybeInjectFaults() error {
 	if c.cfg.RestartProb > 0 && c.rng.Float64() < c.cfg.RestartProb {
 		var down []raft.NodeID
 		for _, id := range c.peers {
-			if c.crashed[id] {
+			if c.crashed[id] && !c.Removed(id) {
 				down = append(down, id)
 			}
 		}
@@ -830,7 +927,7 @@ func (c *Cluster) maybeInjectFaults() error {
 	if c.cfg.CrashProb > 0 && c.rng.Float64() < c.cfg.CrashProb {
 		var live []raft.NodeID
 		for _, id := range c.peers {
-			if !c.crashed[id] {
+			if !c.crashed[id] && !c.Removed(id) {
 				live = append(live, id)
 			}
 		}
@@ -976,5 +1073,52 @@ func (c *Cluster) checkInvariants() error {
 		}
 	}
 
+	// 4. Config Safety (Raft dissertation section 4.1):
+	// Among all live, non-removed nodes that have observed the latest committed
+	// configuration (CommitIndex >= committedConfIdx), any two active voter sets
+	// must guarantee overlapping majorities (quorum(A) + quorum(B) > |A U B|).
+	var activeConfs []struct {
+		id     raft.NodeID
+		voters []raft.NodeID
+	}
+	for _, id := range c.peers {
+		if c.crashed[id] || c.Removed(id) {
+			continue
+		}
+		st := c.nodes[id].Status()
+		if len(st.ConfState.Voters) == 0 || st.CommitIndex < c.committedConfIdx {
+			continue
+		}
+		activeConfs = append(activeConfs, struct {
+			id     raft.NodeID
+			voters []raft.NodeID
+		}{id: id, voters: st.ConfState.Voters})
+	}
+	for i := 0; i < len(activeConfs); i++ {
+		for j := i + 1; j < len(activeConfs); j++ {
+			a, b := activeConfs[i], activeConfs[j]
+			if !quorumsIntersect(a.voters, b.voters) {
+				return fmt.Errorf("sim(seed=%d,tick=%d): Config Safety violated: disjoint majorities possible between node %d voters=%v and node %d voters=%v",
+					c.cfg.Seed, c.tick, a.id, a.voters, b.id, b.voters)
+			}
+		}
+	}
+
 	return nil
+}
+
+func quorumsIntersect(a, b []raft.NodeID) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return true
+	}
+	union := make(map[raft.NodeID]struct{}, len(a)+len(b))
+	for _, id := range a {
+		union[id] = struct{}{}
+	}
+	for _, id := range b {
+		union[id] = struct{}{}
+	}
+	qA := len(a)/2 + 1
+	qB := len(b)/2 + 1
+	return qA+qB > len(union)
 }

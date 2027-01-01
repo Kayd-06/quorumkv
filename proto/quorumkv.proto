@@ -4,16 +4,14 @@ package quorumkv.v1;
 
 option go_package = "github.com/Kayd-06/quorumkv/proto;proto";
 
-// RaftTransport carries node-to-node Raft consensus RPCs over gRPC.
+// ---------------------------------------------------------------------------
+// Node-to-node Raft transport service
+// ---------------------------------------------------------------------------
+
 service RaftTransport {
+  // Send delivers a batch of Raft RPC messages to the receiving peer.
   rpc Send(SendRequest) returns (SendResponse);
 }
-
-message SendRequest {
-  repeated RaftMessage messages = 1;
-}
-
-message SendResponse {}
 
 enum RaftMessageType {
   RAFT_MESSAGE_TYPE_PRE_VOTE = 0;
@@ -24,11 +22,13 @@ enum RaftMessageType {
   RAFT_MESSAGE_TYPE_APPEND_ENTRIES_RESP = 5;
   RAFT_MESSAGE_TYPE_INSTALL_SNAPSHOT = 6;
   RAFT_MESSAGE_TYPE_INSTALL_SNAPSHOT_RESP = 7;
+  RAFT_MESSAGE_TYPE_TIMEOUT_NOW = 8;
 }
 
 enum RaftEntryType {
   RAFT_ENTRY_TYPE_NORMAL = 0;
   RAFT_ENTRY_TYPE_NOOP = 1;
+  RAFT_ENTRY_TYPE_CONF_CHANGE = 2;
 }
 
 message RaftEntry {
@@ -42,6 +42,8 @@ message RaftSnapshotMetadata {
   uint64 index = 1;
   uint64 term = 2;
   repeated uint64 voters = 3;
+  repeated uint64 learners = 4;
+  map<uint64, string> addresses = 5;
 }
 
 message RaftSnapshot {
@@ -59,6 +61,7 @@ message RaftMessage {
   uint64 leader_commit = 7;
   repeated RaftEntry entries = 8;
   RaftSnapshot snapshot = 9;
+
   bool granted = 10;
   bool success = 11;
   uint64 match_index = 12;
@@ -67,7 +70,16 @@ message RaftMessage {
   uint64 read_req_id = 15;
 }
 
-// KV is the client-facing key-value service.
+message SendRequest {
+  repeated RaftMessage messages = 1;
+}
+
+message SendResponse {}
+
+// ---------------------------------------------------------------------------
+// Client KV & Cluster Membership service
+// ---------------------------------------------------------------------------
+
 service KV {
   rpc Put(PutRequest) returns (PutResponse);
   rpc Get(GetRequest) returns (GetResponse);
@@ -75,6 +87,13 @@ service KV {
   rpc CompareAndSwap(CASRequest) returns (CASResponse);
   rpc Scan(ScanRequest) returns (ScanResponse);
   rpc Status(StatusRequest) returns (StatusResponse);
+
+  // Live single-server membership changes & leadership transfer (PR #4).
+  rpc AddMember(AddMemberRequest) returns (AddMemberResponse);
+  rpc PromoteMember(PromoteMemberRequest) returns (PromoteMemberResponse);
+  rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);
+  rpc ListMembers(ListMembersRequest) returns (ListMembersResponse);
+  rpc TransferLeader(TransferLeaderRequest) returns (TransferLeaderResponse);
 }
 
 message LeaderHint {
@@ -176,4 +195,62 @@ message StatusResponse {
   uint64 snapshot_index = 8;
   uint64 last_index = 9;
   repeated PeerInfo peers = 10;
+  repeated PeerInfo learners = 11;
+}
+
+message MemberInfo {
+  uint64 id = 1;
+  string addr = 2;
+  bool is_learner = 3;
+  bool is_leader = 4;
+  uint64 match_index = 5;
+}
+
+message AddMemberRequest {
+  uint64 node_id = 1;
+  string addr = 2;
+  // If true, add as non-voting learner only. If false, add as learner, wait
+  // for catch-up within CatchUpThreshold, and auto-promote to voter.
+  bool learner = 3;
+}
+
+message AddMemberResponse {
+  bool not_leader = 1;
+  LeaderHint leader_hint = 2;
+}
+
+message PromoteMemberRequest {
+  uint64 node_id = 1;
+}
+
+message PromoteMemberResponse {
+  bool not_leader = 1;
+  LeaderHint leader_hint = 2;
+}
+
+message RemoveMemberRequest {
+  uint64 node_id = 1;
+}
+
+message RemoveMemberResponse {
+  bool not_leader = 1;
+  LeaderHint leader_hint = 2;
+}
+
+message ListMembersRequest {}
+
+message ListMembersResponse {
+  repeated MemberInfo members = 1;
+  uint64 leader_id = 2;
+  uint64 term = 3;
+}
+
+message TransferLeaderRequest {
+  // 0 instructs the leader to pick the most caught-up remote voter.
+  uint64 target_id = 1;
+}
+
+message TransferLeaderResponse {
+  bool not_leader = 1;
+  LeaderHint leader_hint = 2;
 }

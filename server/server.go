@@ -21,17 +21,25 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+const maxGRPCMsgSize = 64 * 1024 * 1024 // 64 MiB for large InstallSnapshot transfers
+
 // Config configures a quorumkv server node.
 type Config struct {
-	ID                raft.NodeID
-	Peers             map[raft.NodeID]string // nodeID -> gRPC address
-	DataDir           string
-	GRPCAddr          string
-	HTTPAddr          string
+	ID       raft.NodeID
+	Peers    map[raft.NodeID]string // nodeID -> gRPC address (optional when JoinAddrs is set)
+	JoinAddrs []string              // existing cluster gRPC addresses to join as a new node
+	DataDir  string
+	GRPCAddr string
+	HTTPAddr string
+
 	TickInterval      time.Duration
 	ElectionTick      int
 	HeartbeatTick     int
 	SnapshotThreshold uint64
+	// CatchUpThreshold is the maximum log lag (leader lastIndex - learner matchIndex)
+	// required before AddMember(learner=false) auto-promotes a learner to voter.
+	// Defaults to 10 entries.
+	CatchUpThreshold uint64
 	// EnableLeaseRead enables the optional leader-lease linearizable read path
 	// (avoids a ReadIndex heartbeat RTT). Assumes bounded clock drift between
 	// nodes strictly less than (ElectionTick/2) * TickInterval.
@@ -50,6 +58,9 @@ func (c *Config) setDefaults() {
 	if c.HeartbeatTick <= 0 {
 		c.HeartbeatTick = 1
 	}
+	if c.CatchUpThreshold == 0 {
+		c.CatchUpThreshold = 10
+	}
 }
 
 type proposeWaiter struct {
@@ -65,6 +76,25 @@ type proposeOutcome struct {
 type proposeCall struct {
 	data []byte
 	ch   chan proposeOutcome
+}
+
+type confChangeCall struct {
+	cc raft.ConfChange
+	ch chan proposeOutcome
+}
+
+type transferLeaderCall struct {
+	target raft.NodeID
+	ch     chan error
+}
+
+type memberProgressCall struct {
+	ch chan memberProgressResult
+}
+
+type memberProgressResult struct {
+	status     raft.Status
+	matchIndex map[raft.NodeID]uint64
 }
 
 type readIndexCall struct {
@@ -99,13 +129,17 @@ type Server struct {
 	httpSrv *http.Server
 	httpLis net.Listener
 
-	stepCh    chan raft.Message
-	proposeCh chan proposeCall
-	readCh    chan readIndexCall
-	statusCh  chan chan raft.Status
-	stopCh    chan struct{}
-	doneCh    chan struct{}
-	stopOnce  sync.Once
+	stepCh     chan raft.Message
+	proposeCh  chan proposeCall
+	confCh     chan confChangeCall
+	transferCh chan transferLeaderCall
+	progressCh chan memberProgressCall
+	readCh     chan readIndexCall
+	statusCh   chan chan raft.Status
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	stopOnce   sync.Once
+	removeOnce sync.Once
 
 	applied        uint64
 	lastSnapIdx    uint64
@@ -114,6 +148,9 @@ type Server struct {
 	readWaiters    map[uint64]*pendingReadWaiter
 	peerAckTimes   map[raft.NodeID]time.Time
 	leaseTerm      uint64
+
+	peersMu sync.RWMutex
+	peers   map[raft.NodeID]string
 
 	reqPutTotal    atomic.Int64
 	reqGetTotal    atomic.Int64
@@ -132,14 +169,52 @@ type Server struct {
 	fwdConns   []*grpc.ClientConn
 }
 
+func discoverClusterPeers(addrs []string) map[raft.NodeID]string {
+	discovered := make(map[raft.NodeID]string)
+	for _, addr := range addrs {
+		if addr == "" {
+			continue
+		}
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			continue
+		}
+		c := pb.NewKVClient(conn)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		resp, err := c.Status(ctx, &pb.StatusRequest{})
+		cancel()
+		_ = conn.Close()
+		if err != nil {
+			continue
+		}
+		for _, p := range resp.Peers {
+			if p.Id != 0 && p.Addr != "" {
+				discovered[raft.NodeID(p.Id)] = p.Addr
+			}
+		}
+		for _, l := range resp.Learners {
+			if l.Id != 0 && l.Addr != "" {
+				discovered[raft.NodeID(l.Id)] = l.Addr
+			}
+		}
+		if resp.LeaderId != 0 && resp.LeaderAddr != "" {
+			discovered[raft.NodeID(resp.LeaderId)] = resp.LeaderAddr
+		}
+		if len(discovered) > 0 {
+			break
+		}
+	}
+	return discovered
+}
+
 // Start creates and starts a quorumkv Server. Call Stop() for graceful shutdown.
 func Start(cfg Config) (*Server, error) {
 	cfg.setDefaults()
 	if cfg.ID == 0 {
 		return nil, errors.New("server: Config.ID must be non-zero")
 	}
-	if len(cfg.Peers) == 0 {
-		return nil, errors.New("server: Config.Peers must not be empty")
+	if len(cfg.Peers) == 0 && len(cfg.JoinAddrs) == 0 {
+		return nil, errors.New("server: Config.Peers or Config.JoinAddrs must be provided")
 	}
 	if cfg.DataDir == "" {
 		return nil, errors.New("server: Config.DataDir must not be empty")
@@ -171,15 +246,46 @@ func Start(cfg Config) (*Server, error) {
 		applied = snap.Metadata.Index
 	}
 
-	peerIDs := make([]raft.NodeID, 0, len(cfg.Peers))
-	for id := range cfg.Peers {
-		peerIDs = append(peerIDs, id)
+	peers := make(map[raft.NodeID]string, len(cfg.Peers))
+	for id, addr := range cfg.Peers {
+		peers[id] = addr
 	}
-	slices.Sort(peerIDs)
+	for id, addr := range snap.Metadata.ConfState.Addresses {
+		if addr != "" {
+			peers[id] = addr
+		}
+	}
+
+	isJoin := len(cfg.JoinAddrs) > 0 && len(cfg.Peers) == 0
+	if isJoin {
+		for id, addr := range discoverClusterPeers(cfg.JoinAddrs) {
+			peers[id] = addr
+		}
+	}
+
+	grpcLis, err := net.Listen("tcp", cfg.GRPCAddr)
+	if err != nil {
+		_ = ws.Close()
+		return nil, fmt.Errorf("server: listen grpc %s: %w", cfg.GRPCAddr, err)
+	}
+	if peers[cfg.ID] == "" {
+		peers[cfg.ID] = grpcLis.Addr().String()
+	}
+
+	var peerIDs []raft.NodeID
+	if !isJoin {
+		peerIDs = make([]raft.NodeID, 0, len(cfg.Peers))
+		for id := range cfg.Peers {
+			peerIDs = append(peerIDs, id)
+		}
+		slices.Sort(peerIDs)
+	}
 
 	rn, err := raft.NewRawNode(raft.Config{
 		ID:            cfg.ID,
 		Peers:         peerIDs,
+		PeerAddrs:     peers,
+		Join:          isJoin,
 		ElectionTick:  cfg.ElectionTick,
 		HeartbeatTick: cfg.HeartbeatTick,
 		PreVote:       true,
@@ -187,21 +293,23 @@ func Start(cfg Config) (*Server, error) {
 		Rand:          rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(cfg.ID)*1000003)),
 	})
 	if err != nil {
+		_ = grpcLis.Close()
 		_ = ws.Close()
 		return nil, fmt.Errorf("server: new raft node: %w", err)
 	}
 
-	tr, err := newGRPCTransport(cfg.ID, cfg.Peers)
-	if err != nil {
-		_ = ws.Close()
-		return nil, fmt.Errorf("server: new transport: %w", err)
+	// Merge any addresses recovered from replayed ConfChange entries in WAL.
+	for id, addr := range rn.ConfState().Addresses {
+		if addr != "" {
+			peers[id] = addr
+		}
 	}
 
-	grpcLis, err := net.Listen("tcp", cfg.GRPCAddr)
+	tr, err := newGRPCTransport(cfg.ID, peers)
 	if err != nil {
-		tr.Close()
+		_ = grpcLis.Close()
 		_ = ws.Close()
-		return nil, fmt.Errorf("server: listen grpc %s: %w", cfg.GRPCAddr, err)
+		return nil, fmt.Errorf("server: new transport: %w", err)
 	}
 
 	s := &Server{
@@ -213,6 +321,9 @@ func Start(cfg Config) (*Server, error) {
 		grpcLis:        grpcLis,
 		stepCh:         make(chan raft.Message, 512),
 		proposeCh:      make(chan proposeCall, 256),
+		confCh:         make(chan confChangeCall, 32),
+		transferCh:     make(chan transferLeaderCall, 16),
+		progressCh:     make(chan memberProgressCall, 32),
 		readCh:         make(chan readIndexCall, 256),
 		statusCh:       make(chan chan raft.Status, 32),
 		stopCh:         make(chan struct{}),
@@ -222,11 +333,15 @@ func Start(cfg Config) (*Server, error) {
 		proposeWaiters: make(map[uint64]*proposeWaiter),
 		readWaiters:    make(map[uint64]*pendingReadWaiter),
 		peerAckTimes:   make(map[raft.NodeID]time.Time),
+		peers:          peers,
 		fwdClients:     make(map[string]pb.KVClient),
 	}
 	s.cachedStatus = rn.Status()
 
-	s.grpcSrv = grpc.NewServer()
+	s.grpcSrv = grpc.NewServer(
+		grpc.MaxRecvMsgSize(maxGRPCMsgSize),
+		grpc.MaxSendMsgSize(maxGRPCMsgSize),
+	)
 	pb.RegisterRaftTransportServer(s.grpcSrv, s)
 	pb.RegisterKVServer(s.grpcSrv, s)
 
@@ -267,6 +382,12 @@ func (s *Server) HTTPAddr() string {
 	return s.httpLis.Addr().String()
 }
 
+// Done returns a channel that is closed when the server has stopped
+// (either via Stop() or clean self-shutdown after removal from the cluster).
+func (s *Server) Done() <-chan struct{} {
+	return s.doneCh
+}
+
 // Stop gracefully shuts down HTTP, gRPC, the Raft loop, transport, and WAL.
 func (s *Server) Stop() {
 	s.stopOnce.Do(func() {
@@ -288,6 +409,57 @@ func (s *Server) Stop() {
 		s.fwdMu.Unlock()
 		_ = s.walStore.Close()
 	})
+}
+
+func (s *Server) peerAddr(id raft.NodeID) string {
+	s.peersMu.RLock()
+	addr := s.peers[id]
+	s.peersMu.RUnlock()
+	return addr
+}
+
+func (s *Server) syncPeersFromConfState(cs raft.ConfState, allowPrune bool) {
+	if len(cs.Addresses) == 0 {
+		return
+	}
+	s.peersMu.Lock()
+	changed := false
+	for id, addr := range cs.Addresses {
+		if addr != "" && s.peers[id] != addr {
+			s.peers[id] = addr
+			changed = true
+		}
+	}
+	// Only prune removed peers after the removal is committed so followers can
+	// still deliver AppendEntriesResp back to a departing leader (Raft section 4.1).
+	if allowPrune {
+		memberSet := make(map[raft.NodeID]bool, len(cs.Voters)+len(cs.Learners))
+		for _, id := range cs.Voters {
+			memberSet[id] = true
+		}
+		for _, id := range cs.Learners {
+			memberSet[id] = true
+		}
+		if len(memberSet) > 0 {
+			for id := range s.peers {
+				if id != s.cfg.ID && !memberSet[id] {
+					delete(s.peers, id)
+					changed = true
+				}
+			}
+		}
+	}
+	var snap map[raft.NodeID]string
+	if changed {
+		snap = make(map[raft.NodeID]string, len(s.peers))
+		for id, addr := range s.peers {
+			snap[id] = addr
+		}
+	}
+	s.peersMu.Unlock()
+	if changed {
+		s.transport.SyncPeers(snap)
+	}
 }
 
 func (s *Server) run() {
@@ -324,6 +496,25 @@ func (s *Server) run() {
 			s.handlePropose(req)
 			s.processReady()
 
+		case req := <-s.confCh:
+			s.handleConfChange(req)
+			s.processReady()
+
+		case req := <-s.transferCh:
+			req.ch <- s.rn.TransferLeader(req.target)
+			s.processReady()
+
+		case req := <-s.progressCh:
+			st := s.rn.Status()
+			mi := make(map[raft.NodeID]uint64, len(st.ConfState.Voters)+len(st.ConfState.Learners))
+			for _, id := range st.ConfState.Voters {
+				mi[id] = s.rn.MatchIndex(id)
+			}
+			for _, id := range st.ConfState.Learners {
+				mi[id] = s.rn.MatchIndex(id)
+			}
+			req.ch <- memberProgressResult{status: st, matchIndex: mi}
+
 		case req := <-s.readCh:
 			s.handleReadIndex(req)
 			s.processReady()
@@ -338,8 +529,8 @@ func (s *Server) handleIncomingMessage(m raft.Message) {
 	stBefore := s.rn.Status()
 	if m.Type == raft.MsgAppendEntriesResp && stBefore.Role == raft.RoleLeader && m.Term == stBefore.Term {
 		if s.leaseTerm != stBefore.Term {
-			s.leaseTerm = stBefore.Term
 			clear(s.peerAckTimes)
+			s.leaseTerm = stBefore.Term
 		}
 		s.peerAckTimes[m.From] = time.Now()
 	}
@@ -355,59 +546,61 @@ func (s *Server) handlePropose(req proposeCall) {
 	s.proposeWaiters[idx] = &proposeWaiter{term: term, ch: req.ch}
 }
 
-func (s *Server) hasValidLease() bool {
-	if !s.cfg.EnableLeaseRead {
-		return false
+func (s *Server) handleConfChange(req confChangeCall) {
+	// Ensure transport knows about the new node's address before Raft sends AppendEntries.
+	if len(req.cc.Context) > 0 && req.cc.NodeID != 0 {
+		addr := string(req.cc.Context)
+		s.peersMu.Lock()
+		s.peers[req.cc.NodeID] = addr
+		s.peersMu.Unlock()
+		_ = s.transport.AddPeer(req.cc.NodeID, addr)
 	}
-	st := s.rn.Status()
-	if st.Role != raft.RoleLeader || !s.rn.CommittedInCurrentTerm() {
-		return false
+	idx, term, err := s.rn.ProposeConfChange(req.cc)
+	if err != nil {
+		req.ch <- proposeOutcome{err: err}
+		return
 	}
-	if len(s.cfg.Peers) == 1 {
-		return true
+	s.proposeWaiters[idx] = &proposeWaiter{term: term, ch: req.ch}
+}
+
+func (s *Server) hasValidLease(st raft.Status) bool {
+	if !s.cfg.EnableLeaseRead || st.Role != raft.RoleLeader || !s.rn.CommittedInCurrentTerm() {
+		return false
 	}
 	if s.leaseTerm != st.Term {
 		return false
+	}
+	voters := st.ConfState.Voters
+	quorum := len(voters)/2 + 1
+	if quorum <= 1 {
+		return true
 	}
 	leaseWindow := time.Duration(s.cfg.ElectionTick/2) * s.cfg.TickInterval
 	if leaseWindow <= 0 {
 		return false
 	}
 	now := time.Now()
-	acked := 1
-	quorum := len(s.cfg.Peers)/2 + 1
-	for id := range s.cfg.Peers {
+	acks := 1 // self
+	for _, id := range voters {
 		if id == s.cfg.ID {
 			continue
 		}
-		if ts, ok := s.peerAckTimes[id]; ok && now.Sub(ts) < leaseWindow {
-			acked++
+		if t, ok := s.peerAckTimes[id]; ok && now.Sub(t) < leaseWindow {
+			acks++
 		}
 	}
-	return acked >= quorum
+	return acks >= quorum
 }
 
 func (s *Server) handleReadIndex(req readIndexCall) {
 	st := s.rn.Status()
-	if st.Role != raft.RoleLeader {
+	if st.Role != raft.RoleLeader || !s.rn.CommittedInCurrentTerm() {
 		req.ch <- readIndexOutcome{err: raft.ErrNotLeader}
 		return
 	}
-
-	if s.hasValidLease() {
+	if s.hasValidLease(st) && s.applied >= st.CommitIndex {
 		s.reqLeaseRead.Add(1)
-		if s.applied >= st.CommitIndex {
-			req.ch <- readIndexOutcome{err: nil}
-			return
-		}
-		s.nextReadCtxID++
-		id := s.nextReadCtxID
-		s.readWaiters[id] = &pendingReadWaiter{
-			id:          id,
-			confirmed:   true,
-			confirmedAt: st.CommitIndex,
-			ch:          req.ch,
-		}
+		req.ch <- readIndexOutcome{err: nil}
 		return
 	}
 
@@ -432,6 +625,9 @@ func (s *Server) processReady() {
 	}
 	rd := s.rn.Ready()
 
+	// Sync dynamic peer addresses BEFORE sending messages so new peers are dialable immediately.
+	s.syncPeersFromConfState(s.rn.ConfState(), false)
+
 	if !rd.Snapshot.IsEmpty() {
 		if err := s.walStore.ApplySnapshot(rd.Snapshot); err != nil && !errors.Is(err, raft.ErrSnapOutOfDate) {
 			panic(fmt.Sprintf("server %d: ApplySnapshot failed: %v", s.cfg.ID, err))
@@ -441,6 +637,7 @@ func (s *Server) processReady() {
 		}
 		s.applied = rd.Snapshot.Metadata.Index
 		s.lastSnapIdx = rd.Snapshot.Metadata.Index
+		s.syncPeersFromConfState(rd.Snapshot.Metadata.ConfState, false)
 	}
 
 	if rd.MustSync && (!rd.HardState.IsEmpty() || len(rd.Entries) > 0) {
@@ -497,6 +694,19 @@ func (s *Server) processReady() {
 	s.cachedStatusMu.Lock()
 	s.cachedStatus = st
 	s.cachedStatusMu.Unlock()
+	s.syncPeersFromConfState(st.ConfState, st.CommitIndex >= st.LastIndex && len(rd.Messages) == 0)
+
+	if st.Removed {
+		s.failAllWaiters(raft.ErrStopped)
+		s.removeOnce.Do(func() {
+			// Give gRPC a brief moment to flush the RemoveMember response before shutting down.
+			go func() {
+				time.Sleep(50 * time.Millisecond)
+				s.Stop()
+			}()
+		})
+		return
+	}
 
 	if st.Role != raft.RoleLeader {
 		s.failAllWaiters(raft.ErrNotLeader)
@@ -520,11 +730,29 @@ func (s *Server) maybeTakeSnapshot() {
 	if err != nil {
 		return
 	}
+	cs := s.rn.ConfStateAt(idx)
+	// Ensure ConfState.Addresses has all known member addresses.
+	if cs.Addresses == nil {
+		cs.Addresses = make(map[raft.NodeID]string)
+	}
+	s.peersMu.RLock()
+	for _, id := range cs.Voters {
+		if addr := s.peers[id]; addr != "" {
+			cs.Addresses[id] = addr
+		}
+	}
+	for _, id := range cs.Learners {
+		if addr := s.peers[id]; addr != "" {
+			cs.Addresses[id] = addr
+		}
+	}
+	s.peersMu.RUnlock()
+
 	snap := raft.Snapshot{
 		Metadata: raft.SnapshotMetadata{
 			Index:     idx,
 			Term:      term,
-			ConfState: raft.ConfState{Voters: s.rn.Peers()},
+			ConfState: cs,
 		},
 		Data: data,
 	}
@@ -557,7 +785,7 @@ func (s *Server) leaderHint() *pb.LeaderHint {
 	}
 	return &pb.LeaderHint{
 		LeaderId:   uint64(st.Lead),
-		LeaderAddr: s.cfg.Peers[st.Lead],
+		LeaderAddr: s.peerAddr(st.Lead),
 	}
 }
 
@@ -578,6 +806,44 @@ func (s *Server) proposeCommand(ctx context.Context, cmd kv.Command) (kv.Result,
 		return kv.Result{}, ctx.Err()
 	case <-s.doneCh:
 		return kv.Result{}, raft.ErrStopped
+	}
+}
+
+func (s *Server) proposeConfChange(ctx context.Context, cc raft.ConfChange) error {
+	ch := make(chan proposeOutcome, 1)
+	select {
+	case s.confCh <- confChangeCall{cc: cc, ch: ch}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.doneCh:
+		return raft.ErrStopped
+	}
+	select {
+	case out := <-ch:
+		return out.err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.doneCh:
+		return raft.ErrStopped
+	}
+}
+
+func (s *Server) getMemberProgress(ctx context.Context) (memberProgressResult, error) {
+	ch := make(chan memberProgressResult, 1)
+	select {
+	case s.progressCh <- memberProgressCall{ch: ch}:
+	case <-ctx.Done():
+		return memberProgressResult{}, ctx.Err()
+	case <-s.doneCh:
+		return memberProgressResult{}, raft.ErrStopped
+	}
+	select {
+	case res := <-ch:
+		return res, nil
+	case <-ctx.Done():
+		return memberProgressResult{}, ctx.Err()
+	case <-s.doneCh:
+		return memberProgressResult{}, raft.ErrStopped
 	}
 }
 
@@ -619,6 +885,10 @@ func (s *Server) currentStatus(ctx context.Context) (raft.Status, error) {
 	}
 }
 
+func isRetryableLeaderErr(err error) bool {
+	return errors.Is(err, raft.ErrNotLeader) || errors.Is(err, raft.ErrTransferInProgress)
+}
+
 func (s *Server) Send(ctx context.Context, req *pb.SendRequest) (*pb.SendResponse, error) {
 	for _, pm := range req.Messages {
 		m := fromProtoMessage(pm)
@@ -642,7 +912,7 @@ func (s *Server) Put(ctx context.Context, req *pb.PutRequest) (*pb.PutResponse, 
 		Key:      req.Key,
 		Value:    req.Value,
 	})
-	if errors.Is(err, raft.ErrNotLeader) {
+	if isRetryableLeaderErr(err) {
 		s.reqNotLeader.Add(1)
 		return &pb.PutResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
 	}
@@ -660,7 +930,7 @@ func (s *Server) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, 
 		return &pb.GetResponse{Found: ok, Value: val}, nil
 	}
 	if err := s.waitLinearizableRead(ctx); err != nil {
-		if errors.Is(err, raft.ErrNotLeader) {
+		if isRetryableLeaderErr(err) {
 			s.reqNotLeader.Add(1)
 			return &pb.GetResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
 		}
@@ -678,7 +948,7 @@ func (s *Server) Delete(ctx context.Context, req *pb.DeleteRequest) (*pb.DeleteR
 		SeqNum:   req.SeqNum,
 		Key:      req.Key,
 	})
-	if errors.Is(err, raft.ErrNotLeader) {
+	if isRetryableLeaderErr(err) {
 		s.reqNotLeader.Add(1)
 		return &pb.DeleteResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
 	}
@@ -699,7 +969,7 @@ func (s *Server) CompareAndSwap(ctx context.Context, req *pb.CASRequest) (*pb.CA
 		ExpectedValue:  req.ExpectedValue,
 		Value:          req.NewValue,
 	})
-	if errors.Is(err, raft.ErrNotLeader) {
+	if isRetryableLeaderErr(err) {
 		s.reqNotLeader.Add(1)
 		return &pb.CASResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
 	}
@@ -720,7 +990,7 @@ func (s *Server) Scan(ctx context.Context, req *pb.ScanRequest) (*pb.ScanRespons
 		s.reqStaleRead.Add(1)
 	} else {
 		if err := s.waitLinearizableRead(ctx); err != nil {
-			if errors.Is(err, raft.ErrNotLeader) {
+			if isRetryableLeaderErr(err) {
 				s.reqNotLeader.Add(1)
 				return &pb.ScanResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
 			}
@@ -740,27 +1010,188 @@ func (s *Server) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.StatusRes
 	if err != nil {
 		return nil, err
 	}
-	peerIDs := make([]raft.NodeID, 0, len(s.cfg.Peers))
-	for id := range s.cfg.Peers {
-		peerIDs = append(peerIDs, id)
+	voters := make([]*pb.PeerInfo, len(st.ConfState.Voters))
+	for i, id := range st.ConfState.Voters {
+		voters[i] = &pb.PeerInfo{Id: uint64(id), Addr: s.peerAddr(id)}
 	}
-	slices.Sort(peerIDs)
-	peers := make([]*pb.PeerInfo, len(peerIDs))
-	for i, id := range peerIDs {
-		peers[i] = &pb.PeerInfo{Id: uint64(id), Addr: s.cfg.Peers[id]}
+	learners := make([]*pb.PeerInfo, len(st.ConfState.Learners))
+	for i, id := range st.ConfState.Learners {
+		learners[i] = &pb.PeerInfo{Id: uint64(id), Addr: s.peerAddr(id)}
 	}
 	return &pb.StatusResponse{
 		NodeId:        uint64(st.ID),
 		Role:          st.Role.String(),
 		Term:          st.Term,
 		LeaderId:      uint64(st.Lead),
-		LeaderAddr:    s.cfg.Peers[st.Lead],
+		LeaderAddr:    s.peerAddr(st.Lead),
 		CommitIndex:   st.CommitIndex,
 		LastApplied:   st.LastApplied,
 		SnapshotIndex: st.SnapshotIndex,
 		LastIndex:     st.LastIndex,
-		Peers:         peers,
+		Peers:         voters,
+		Learners:      learners,
 	}, nil
+}
+
+func (s *Server) AddMember(ctx context.Context, req *pb.AddMemberRequest) (*pb.AddMemberResponse, error) {
+	nodeID := raft.NodeID(req.NodeId)
+	// Step 1: add as non-voting learner first (so it catches up without shrinking quorum).
+	err := s.proposeConfChange(ctx, raft.ConfChange{
+		Type:    raft.ConfChangeAddLearner,
+		NodeID:  nodeID,
+		Context: []byte(req.Addr),
+	})
+	if isRetryableLeaderErr(err) {
+		return &pb.AddMemberResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if req.Learner {
+		return &pb.AddMemberResponse{}, nil
+	}
+
+	// Step 2: wait until learner catches up within CatchUpThreshold before auto-promoting.
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		prog, err := s.getMemberProgress(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if prog.status.Role != raft.RoleLeader {
+			return &pb.AddMemberResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
+		}
+		match := prog.matchIndex[nodeID]
+		if prog.status.LastIndex <= match+s.cfg.CatchUpThreshold {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("learner %d did not catch up before deadline (match=%d last=%d): %w",
+				nodeID, match, prog.status.LastIndex, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+
+	// Step 3: promote caught-up learner to voting member.
+	err = s.proposeConfChange(ctx, raft.ConfChange{
+		Type:    raft.ConfChangeAddNode,
+		NodeID:  nodeID,
+		Context: []byte(req.Addr),
+	})
+	if isRetryableLeaderErr(err) {
+		return &pb.AddMemberResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &pb.AddMemberResponse{}, nil
+}
+
+func (s *Server) PromoteMember(ctx context.Context, req *pb.PromoteMemberRequest) (*pb.PromoteMemberResponse, error) {
+	nodeID := raft.NodeID(req.NodeId)
+	err := s.proposeConfChange(ctx, raft.ConfChange{
+		Type:    raft.ConfChangeAddNode,
+		NodeID:  nodeID,
+		Context: []byte(s.peerAddr(nodeID)),
+	})
+	if isRetryableLeaderErr(err) {
+		return &pb.PromoteMemberResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &pb.PromoteMemberResponse{}, nil
+}
+
+func (s *Server) RemoveMember(ctx context.Context, req *pb.RemoveMemberRequest) (*pb.RemoveMemberResponse, error) {
+	err := s.proposeConfChange(ctx, raft.ConfChange{
+		Type:   raft.ConfChangeRemoveNode,
+		NodeID: raft.NodeID(req.NodeId),
+	})
+	if isRetryableLeaderErr(err) {
+		return &pb.RemoveMemberResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &pb.RemoveMemberResponse{}, nil
+}
+
+func (s *Server) ListMembers(ctx context.Context, _ *pb.ListMembersRequest) (*pb.ListMembersResponse, error) {
+	prog, err := s.getMemberProgress(ctx)
+	if err != nil {
+		return nil, err
+	}
+	st := prog.status
+	members := make([]*pb.MemberInfo, 0, len(st.ConfState.Voters)+len(st.ConfState.Learners))
+	for _, id := range st.ConfState.Voters {
+		members = append(members, &pb.MemberInfo{
+			Id:         uint64(id),
+			Addr:       s.peerAddr(id),
+			IsLearner:  false,
+			IsLeader:   id == st.Lead,
+			MatchIndex: prog.matchIndex[id],
+		})
+	}
+	for _, id := range st.ConfState.Learners {
+		members = append(members, &pb.MemberInfo{
+			Id:         uint64(id),
+			Addr:       s.peerAddr(id),
+			IsLearner:  true,
+			IsLeader:   false,
+			MatchIndex: prog.matchIndex[id],
+		})
+	}
+	return &pb.ListMembersResponse{
+		Members:  members,
+		LeaderId: uint64(st.Lead),
+		Term:     st.Term,
+	}, nil
+}
+
+func (s *Server) TransferLeader(ctx context.Context, req *pb.TransferLeaderRequest) (*pb.TransferLeaderResponse, error) {
+	ch := make(chan error, 1)
+	select {
+	case s.transferCh <- transferLeaderCall{target: raft.NodeID(req.TargetId), ch: ch}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.doneCh:
+		return nil, raft.ErrStopped
+	}
+	var err error
+	select {
+	case err = <-ch:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.doneCh:
+		return nil, raft.ErrStopped
+	}
+	if errors.Is(err, raft.ErrNotLeader) {
+		return &pb.TransferLeaderResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Wait briefly until leadership actually steps down (or context expires).
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		st, err := s.currentStatus(ctx)
+		if err != nil {
+			return &pb.TransferLeaderResponse{}, nil
+		}
+		if st.Role != raft.RoleLeader {
+			return &pb.TransferLeaderResponse{}, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 func (s *Server) getForwardClient(addr string) (pb.KVClient, error) {
@@ -769,7 +1200,13 @@ func (s *Server) getForwardClient(addr string) (pb.KVClient, error) {
 	if c, ok := s.fwdClients[addr]; ok {
 		return c, nil
 	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallSendMsgSize(maxGRPCMsgSize),
+			grpc.MaxCallRecvMsgSize(maxGRPCMsgSize),
+		),
+	)
 	if err != nil {
 		return nil, err
 	}
