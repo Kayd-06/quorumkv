@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"net"
 	"sync"
 	"time"
 
@@ -23,15 +24,17 @@ type peerSender struct {
 // send queues and dynamic peer addition/removal for live membership changes.
 type grpcTransport struct {
 	selfID  raft.NodeID
+	localIP net.IP
 	mu      sync.RWMutex
 	senders map[raft.NodeID]*peerSender
 	closed  bool
 	wg      sync.WaitGroup
 }
 
-func newGRPCTransport(selfID raft.NodeID, peers map[raft.NodeID]string) (*grpcTransport, error) {
+func newGRPCTransport(selfID raft.NodeID, localIP net.IP, peers map[raft.NodeID]string) (*grpcTransport, error) {
 	t := &grpcTransport{
 		selfID:  selfID,
+		localIP: localIP,
 		senders: make(map[raft.NodeID]*peerSender, len(peers)),
 	}
 	for id, addr := range peers {
@@ -63,13 +66,21 @@ func (t *grpcTransport) AddPeer(id raft.NodeID, addr string) error {
 		close(existing.stopCh)
 		delete(t.senders, id)
 	}
-	conn, err := grpc.NewClient(addr,
+	dialOpts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallSendMsgSize(64*1024*1024),
 			grpc.MaxCallRecvMsgSize(64*1024*1024),
 		),
-	)
+	}
+	if t.localIP != nil && !t.localIP.IsUnspecified() {
+		ip := t.localIP
+		dialOpts = append(dialOpts, grpc.WithContextDialer(func(ctx context.Context, target string) (net.Conn, error) {
+			d := net.Dialer{LocalAddr: &net.TCPAddr{IP: ip}}
+			return d.DialContext(ctx, "tcp", target)
+		}))
+	}
+	conn, err := grpc.NewClient(addr, dialOpts...)
 	if err != nil {
 		return err
 	}

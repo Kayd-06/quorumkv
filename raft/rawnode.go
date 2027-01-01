@@ -82,6 +82,12 @@ func (rn *RawNode) ProposeWithIndex(data []byte) (uint64, uint64, error) {
 	return rn.raft.proposeWithIndex(data)
 }
 
+// ProposeBatch appends a batch of client commands in a single Raft step and
+// broadcasts one AppendEntries round, returning (firstIndex, term, err).
+func (rn *RawNode) ProposeBatch(datas [][]byte) (uint64, uint64, error) {
+	return rn.raft.proposeBatch(datas)
+}
+
 // ProposeConfChange submits a single-server membership change (Raft dissertation section 4.1).
 func (rn *RawNode) ProposeConfChange(cc ConfChange) (uint64, uint64, error) {
 	return rn.raft.proposeConfChange(cc)
