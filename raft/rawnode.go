@@ -1,0 +1,130 @@
+package raft
+
+// RawNode is the deterministic, single-threaded Raft API driven by explicit
+// Tick, Step, Propose, Ready, and Advance calls. It spawns no goroutines and
+// reads no wall-clock time, making it directly testable under deterministic
+// simulation.
+type RawNode struct {
+	raft          *raftCore
+	prevSoftState SoftState
+	prevHardState HardState
+}
+
+// NewRawNode creates a new RawNode from the given configuration.
+func NewRawNode(cfg Config) (*RawNode, error) {
+	r, err := newRaftCore(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &RawNode{
+		raft:          r,
+		prevSoftState: r.softState(),
+		prevHardState: r.hardState(),
+	}, nil
+}
+
+// ID returns this node's ID.
+func (rn *RawNode) ID() NodeID {
+	return rn.raft.id
+}
+
+// Peers returns a copy of the cluster peer list.
+func (rn *RawNode) Peers() []NodeID {
+	out := make([]NodeID, len(rn.raft.peers))
+	copy(out, rn.raft.peers)
+	return out
+}
+
+// Tick advances the node's logical clock by one tick.
+func (rn *RawNode) Tick() {
+	rn.raft.tick()
+}
+
+// Step processes a single incoming Raft RPC message.
+func (rn *RawNode) Step(m Message) {
+	rn.raft.step(m)
+}
+
+// Propose submits a client command to the Raft log. Returns ErrNotLeader if
+// this node is not currently the leader.
+func (rn *RawNode) Propose(data []byte) error {
+	return rn.raft.propose(data)
+}
+
+// Status returns a point-in-time snapshot of the node's state.
+func (rn *RawNode) Status() Status {
+	return rn.raft.status()
+}
+
+// HasReady reports whether there is pending state to persist, messages to send,
+// or committed entries to apply.
+func (rn *RawNode) HasReady() bool {
+	r := rn.raft
+	if r.softState() != rn.prevSoftState {
+		return true
+	}
+	if r.hardState() != rn.prevHardState {
+		return true
+	}
+	if len(r.log.unstable) > 0 {
+		return true
+	}
+	if r.log.hasNextCommittedEntries() {
+		return true
+	}
+	if len(r.msgs) > 0 {
+		return true
+	}
+	return false
+}
+
+// Ready returns the current set of state updates, entries, and messages for
+// the caller to persist, transmit, and apply. Callers must invoke Advance(rd)
+// once processing completes.
+func (rn *RawNode) Ready() Ready {
+	r := rn.raft
+	rd := Ready{
+		Entries:          r.log.unstableEntries(),
+		CommittedEntries: r.log.nextCommittedEntries(),
+	}
+
+	if ss := r.softState(); ss != rn.prevSoftState {
+		ssCopy := ss
+		rd.SoftState = &ssCopy
+	}
+
+	hs := r.hardState()
+	if hs != rn.prevHardState {
+		rd.HardState = hs
+	}
+
+	// MustSync is true whenever durable state (Term, Vote, or log Entries) changed.
+	if hs.Term != rn.prevHardState.Term || hs.Vote != rn.prevHardState.Vote || len(rd.Entries) > 0 {
+		rd.MustSync = true
+	}
+
+	if len(r.msgs) > 0 {
+		rd.Messages = r.msgs
+		r.msgs = nil
+	}
+
+	return rd
+}
+
+// Advance notifies the RawNode that the caller has finished persisting,
+// sending, and applying the given Ready.
+func (rn *RawNode) Advance(rd Ready) {
+	if rd.SoftState != nil {
+		rn.prevSoftState = *rd.SoftState
+	}
+	if !rd.HardState.IsEmpty() {
+		rn.prevHardState = rd.HardState
+	}
+	if n := len(rd.Entries); n > 0 {
+		last := rd.Entries[n-1]
+		rn.raft.log.stableTo(last.Index, last.Term)
+	}
+	if n := len(rd.CommittedEntries); n > 0 {
+		rn.raft.log.appliedTo(rd.CommittedEntries[n-1].Index)
+	}
+}
