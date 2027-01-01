@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Multi-process Jepsen-style linearizability verification (`jepsen/`) using `github.com/anishathalye/porcupine`:
+  - `KVModel` (Put, Get, Delete, CAS partitioned by key) and `RegisterModel` (single-key stress), keeping timed-out/unknown-outcome operations as pending-forever (`Return = maxReturn + 1`) rather than dropping them.
+  - Zero-root per-link TCP proxy mesh (`jepsen/proxy.go`) using per-node loopback source IPs (`127.0.0.101..106`) and outbound `LocalAddr` binding in `server/transport.go` for majority/minority, bridge, and leader-isolation partitions, plus link drop and delay.
+  - Real N=5 OS-process chaos suite (`jepsen/harness.go`, `jepsen/jepsen_test.go`) injecting `SIGKILL`+restart, `SIGSTOP`/`SIGCONT`, network partitions, and live membership changes, asserting Porcupine linearizability for ReadIndex reads, zero lost acknowledged writes, and exactly-once CAS increments.
+  - Optional `server.Config.Clock` injection for honest leader-lease clock-skew testing (`TestJepsenLeaseReadClockSkew`), capturing the expected Porcupine `Illegal` counterexample when clock drift breaks the lease assumption, plus explicit exclusion of `WithStale()` reads from linearizability checks.
+  - PR `jepsen-chaos` job in `.github/workflows/ci.yml` and nightly / `workflow_dispatch` workflow in `.github/workflows/jepsen-nightly.yml`, both uploading Porcupine HTML visualizations as CI artifacts.
+- Reproducible 3- and 5-node benchmark harness (`bench/main.go`) measuring throughput and p50/p99 latency for PUT, ReadIndex GET, and LeaderLease GET with `fsync=true`, with before/after results checked in at `bench/results_before_batching.csv`, `bench/results.csv`, and `bench/results.md`.
+
+### Changed
+- Leader proposal and ReadIndex batching: added `raft.RawNode.ProposeBatch` and drained up to 64 queued proposals or ReadIndex requests per `processReady()` / WAL `fsync` in `server/server.go`, improving 5-node PUT throughput at concurrency 64 from 1,236 to 10,596 ops/s (8.57x) and 3-node PUT at concurrency 32 from 2,505 to 9,215 ops/s (3.68x).
+
 ### Fixed
 - Membership rollback after local compaction: `recomputeConfState` used a cached bootstrap/startup `baseConf`, so a follower that had locally compacted past committed `ConfChange` entries and later truncated a conflicting suffix reverted to the bootstrap voter set (CI seed 1097: node 2 showed voters `[1 2 3]` while its snapshot said `[2 3 4]`). The snapshot-boundary configuration is now read from storage on each recompute, and local snapshots record `ConfStateAt(index)` so they do not capture later uncommitted configuration changes. Added `TestMembershipRegressionSeed1097`.
 

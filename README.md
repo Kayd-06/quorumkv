@@ -216,17 +216,75 @@ go test -race -short -v ./server/...
 # Deterministic simulation (1,200 Raft seeds + 20 KV seeds)
 go test -race -v -timeout 10m ./sim/...
 
-# 3-node cluster benchmarks (run without -race for accurate numbers)
-go test -v -run TestClusterBenchmarks ./server/...
+# Multi-process Jepsen linearizability suite (Porcupine)
+go test -v -timeout 10m ./jepsen/...
+
+# Reproducible 3- and 5-node benchmarks (fsync=true)
+go run ./bench -csv bench/results.csv
 ```
+
+## Verification
+
+`quorumkv` is verified at two independent levels: deterministic in-memory simulation (`sim/`, 2,400+ seeds) and **real multi-process Jepsen-style linearizability verification** (`jepsen/`) checked with [Porcupine](https://github.com/anishathalye/porcupine).
+
+### What is checked (`jepsen/`)
+
+- **Real N=5 OS processes**: Every chaos test compiles `./cmd/quorumkv` and launches 5 independent OS processes on localhost, each with its own WAL/snapshot data directory (`--sync=true`).
+- **Zero-root per-link TCP proxy mesh (`jepsen/proxy.go`)**: Each node binds its gRPC listener and outbound transport dialer to a dedicated loopback IP (`127.0.0.101..106`), routing inter-node RPCs through `ProxyMesh` so the nemesis can drop, delay, and partition arbitrary directed links without root or `iptables`.
+- **Porcupine models (`jepsen/model.go`)**:
+  - `KVModel`: covers `Put`, `Get`, `Delete`, and `CAS`, partitioned by key.
+  - `RegisterModel`: single-key linearizable register stress model.
+  - **Indeterminate operations**: every invoked operation records exact call/return timestamps; timed-out or unknown-outcome operations are never dropped — they are kept in the history as pending-forever (`Return = maxReturn + 1`) so Porcupine considers both applied and unapplied outcomes soundly.
+- **Faults injected on a schedule**:
+  - `SIGKILL` + restart (targeting the leader or random peers)
+  - `SIGSTOP` / `SIGCONT` process pauses
+  - Majority/minority network partitions (`[1,2,3] | [4,5]`)
+  - Bridge / asymmetric partitions (`[1,2] - [3] - [4,5]`)
+  - Leader isolation
+  - Live cluster membership changes (joining node 6 as learner, promoting to voter, then removing node 6)
+- **Additional safety assertions**: zero lost acknowledged writes across leader kill + restart, and exactly-once application of concurrent CAS increments.
+
+### Verification results (representative local run)
+
+| Suite | Model | Consistency | Ops Checked (Unknown) | Faults Injected | Porcupine Result |
+|---|---|---|---:|---:|---|
+| `TestJepsenKVReadIndexFaults` | `KVModel` (3 keys) | ReadIndex | 6,317 (17) | 7 (2 SIGKILL, 1 SIGSTOP, 3 partitions, 1 membership) | `Ok` (12.4 ms) |
+| `TestJepsenRegisterSingleKeyStress` | `RegisterModel` (1 key) | ReadIndex | 3,695 (5) | 3 (SIGKILL, partition, SIGSTOP) | `Ok` (9.8 ms) |
+| `TestJepsenLeaseReadUnderSIGSTOP` | `KVModel` (2 keys) | LeaderLease | 3,017 (0) | 5 leader `SIGSTOP`/`SIGCONT` pauses | `Ok` (4.6 ms)* |
+| `TestJepsenLeaseReadClockSkew` | `KVModel` (1 key) | LeaderLease | 3 (0) | Leader isolation + injected frozen lease clock | `Illegal` (expected)** |
+| `TestJepsenStaleModeExcluded` | — | Stale (`WithStale`) | — | — | Explicitly excluded from linearizability |
+
+\* On Linux, Go's `time.Now()` reads `CLOCK_MONOTONIC`, which continues advancing while a process is frozen by `SIGSTOP`. Consequently, a pause longer than the lease window expires the lease before `SIGCONT` returns — leaving only the narrow race window between `hasValidLease()` and socket write.  
+\*\* When the leader-lease clock assumption (`drift < election_timeout / 2`) is violated via honest clock injection (`server.Config.Clock`), an isolated old leader serves a stale value (`"v1"` after `"v2"` committed on the new majority leader). Porcupine catches the exact linearizability violation (`Illegal`) and writes the counterexample HTML visualization. Use default **ReadIndex** whenever strict linearizability is required without bounded-clock guarantees.
+
+### Benchmarks (3-Node and 5-Node, `fsync=true`)
+
+Measured via `go run ./bench -csv bench/results.csv` on `linux/amd64` (8 CPUs, `go1.27.3`, local TCP loopback, `fsync=true`). PR #5 added leader proposal and ReadIndex batching (`raft.RawNode.ProposeBatch` + draining up to 64 queued requests per `processReady()` / WAL `fsync`):
+
+| Cluster | Workload | Concurrency | Before (ops/s) | Before p50 / p99 | After (ops/s) | After p50 / p99 | Speedup |
+|---|---|---:|---:|---|---:|---|---:|
+| 3-node | PUT | 1 | 823 | 1.08 ms / 2.78 ms | 1,111 | 0.82 ms / 1.71 ms | 1.35x |
+| 3-node | PUT | 8 | 1,755 | 4.43 ms / 8.44 ms | 3,910 | 1.84 ms / 3.78 ms | 2.23x |
+| 3-node | PUT | 32 | 2,505 | 11.67 ms / 25.87 ms | 9,215 | 3.20 ms / 7.96 ms | 3.68x |
+| 3-node | PUT | 64 | 2,656 | 23.33 ms / 37.27 ms | 4,780 | 15.28 ms / 19.31 ms | 1.80x |
+| 3-node | GET (ReadIndex) | 32 | 16,584 | 1.56 ms / 5.29 ms | 25,977 | 0.97 ms / 2.65 ms | 1.57x |
+| 3-node | GET (LeaderLease) | 32 | 50,631 | 0.48 ms / 1.87 ms | 53,795 | 0.45 ms / 1.69 ms | 1.06x |
+| 5-node | PUT | 1 | 1,006 | 0.83 ms / 2.25 ms | 1,043 | 0.86 ms / 1.98 ms | 1.04x |
+| 5-node | PUT | 8 | 811 | 9.64 ms / 18.01 ms | 3,032 | 2.64 ms / 4.70 ms | 3.74x |
+| 5-node | PUT | 32 | 1,113 | 28.06 ms / 55.74 ms | 7,308 | 4.29 ms / 7.78 ms | 6.57x |
+| 5-node | PUT | 64 | 1,236 | 51.39 ms / 71.04 ms | 10,596 | 5.94 ms / 10.45 ms | 8.57x |
+| 5-node | GET (ReadIndex) | 32 | 20,514 | 1.24 ms / 4.44 ms | 23,406 | 1.11 ms / 2.95 ms | 1.14x |
+| 5-node | GET (LeaderLease) | 32 | 57,417 | 0.46 ms / 1.85 ms | 60,395 | 0.43 ms / 1.72 ms | 1.05x |
+
+Full tables and raw CSVs are checked in under `bench/results.md`, `bench/results.csv`, and `bench/results_before_batching.csv`.
 
 ## Roadmap
 
 - **PR #1 (merged)**: Core Raft engine (`raft/`) and deterministic fault-injecting simulation harness (`sim/`).
 - **PR #2 (merged)**: Segmented CRC32C write-ahead log (`wal/`), atomic snapshots, `InstallSnapshot` RPC, log compaction, WAL fuzzing, and extended simulator.
 - **PR #3 (merged)**: Key-value state machine, exactly-once client sessions, `ReadIndex` + leader-lease + stale reads, gRPC/HTTP API, Go client, `quorumkv`/`qkvctl` binaries, Docker Compose, multi-process integration tests, and benchmarks.
-- **PR #4 (current)**: Live single-server membership changes (Raft §4.1), learners & auto-promotion, graceful removal, `TimeoutNow` leadership transfer, `--join`, `qkvctl member`/`leader` CLI, 1,200-seed membership simulation, and multi-process 3->5->4->3 integration tests.
-- **PR #5**: Linearizability verification with Porcupine under real multi-process fault injection (Jepsen-style) plus benchmarks.
+- **PR #4 (merged)**: Live single-server membership changes (Raft §4.1), learners & auto-promotion, graceful removal, `TimeoutNow` leadership transfer, `--join`, `qkvctl member`/`leader` CLI, 1,200-seed membership simulation, and multi-process 3->5->4->3 integration tests.
+- **PR #5 (current)**: Linearizability verification with Porcupine under real multi-process fault injection (Jepsen-style), leader proposal/ReadIndex batching, and 3-/5-node benchmarks.
 - **PR #6**: Interactive cluster visualizer dashboard, documentation site, and signed release.
 
 ## License

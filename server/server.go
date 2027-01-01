@@ -44,7 +44,9 @@ type Config struct {
 	// (avoids a ReadIndex heartbeat RTT). Assumes bounded clock drift between
 	// nodes strictly less than (ElectionTick/2) * TickInterval.
 	EnableLeaseRead bool
-	Sync            bool
+	// Clock optionally overrides time.Now for leader-lease checks (defaults to time.Now).
+	Clock func() time.Time
+	Sync  bool
 	WALSegmentSize  int64
 }
 
@@ -305,7 +307,13 @@ func Start(cfg Config) (*Server, error) {
 		}
 	}
 
-	tr, err := newGRPCTransport(cfg.ID, peers)
+	var localIP net.IP
+	if host, _, splitErr := net.SplitHostPort(cfg.GRPCAddr); splitErr == nil && host != "" {
+		if ip := net.ParseIP(host); ip != nil && !ip.IsUnspecified() {
+			localIP = ip
+		}
+	}
+	tr, err := newGRPCTransport(cfg.ID, localIP, peers)
 	if err != nil {
 		_ = grpcLis.Close()
 		_ = ws.Close()
@@ -493,7 +501,18 @@ func (s *Server) run() {
 			s.processReady()
 
 		case req := <-s.proposeCh:
-			s.handlePropose(req)
+			batch := make([]proposeCall, 1, 64)
+			batch[0] = req
+		drainPropose:
+			for len(batch) < 64 {
+				select {
+				case req2 := <-s.proposeCh:
+					batch = append(batch, req2)
+				default:
+					break drainPropose
+				}
+			}
+			s.handleProposeBatch(batch)
 			s.processReady()
 
 		case req := <-s.confCh:
@@ -517,6 +536,15 @@ func (s *Server) run() {
 
 		case req := <-s.readCh:
 			s.handleReadIndex(req)
+		drainReads:
+			for range 63 {
+				select {
+				case req2 := <-s.readCh:
+					s.handleReadIndex(req2)
+				default:
+					break drainReads
+				}
+			}
 			s.processReady()
 
 		case ch := <-s.statusCh:
@@ -532,18 +560,26 @@ func (s *Server) handleIncomingMessage(m raft.Message) {
 			clear(s.peerAckTimes)
 			s.leaseTerm = stBefore.Term
 		}
-		s.peerAckTimes[m.From] = time.Now()
+		s.peerAckTimes[m.From] = s.now()
 	}
 	s.rn.Step(m)
 }
 
-func (s *Server) handlePropose(req proposeCall) {
-	idx, term, err := s.rn.ProposeWithIndex(req.data)
+func (s *Server) handleProposeBatch(batch []proposeCall) {
+	datas := make([][]byte, len(batch))
+	for i, req := range batch {
+		datas[i] = req.data
+	}
+	firstIdx, term, err := s.rn.ProposeBatch(datas)
 	if err != nil {
-		req.ch <- proposeOutcome{err: err}
+		for _, req := range batch {
+			req.ch <- proposeOutcome{err: err}
+		}
 		return
 	}
-	s.proposeWaiters[idx] = &proposeWaiter{term: term, ch: req.ch}
+	for i, req := range batch {
+		s.proposeWaiters[firstIdx+uint64(i)] = &proposeWaiter{term: term, ch: req.ch}
+	}
 }
 
 func (s *Server) handleConfChange(req confChangeCall) {
@@ -563,6 +599,13 @@ func (s *Server) handleConfChange(req confChangeCall) {
 	s.proposeWaiters[idx] = &proposeWaiter{term: term, ch: req.ch}
 }
 
+func (s *Server) now() time.Time {
+	if s.cfg.Clock != nil {
+		return s.cfg.Clock()
+	}
+	return time.Now()
+}
+
 func (s *Server) hasValidLease(st raft.Status) bool {
 	if !s.cfg.EnableLeaseRead || st.Role != raft.RoleLeader || !s.rn.CommittedInCurrentTerm() {
 		return false
@@ -579,7 +622,7 @@ func (s *Server) hasValidLease(st raft.Status) bool {
 	if leaseWindow <= 0 {
 		return false
 	}
-	now := time.Now()
+	now := s.now()
 	acks := 1 // self
 	for _, id := range voters {
 		if id == s.cfg.ID {

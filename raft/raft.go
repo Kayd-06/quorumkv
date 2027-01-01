@@ -531,6 +531,39 @@ func (r *raftCore) propose(data []byte) error {
 	return err
 }
 
+func (r *raftCore) proposeBatch(datas [][]byte) (uint64, uint64, error) {
+	if r.role != RoleLeader {
+		return 0, 0, ErrNotLeader
+	}
+	if r.leadTransferee != 0 {
+		return 0, 0, ErrTransferInProgress
+	}
+	if len(datas) == 0 {
+		return r.log.lastIndex(), r.term, nil
+	}
+	firstIdx := r.log.lastIndex() + 1
+	ents := make([]Entry, len(datas))
+	for i, d := range datas {
+		cp := make([]byte, len(d))
+		copy(cp, d)
+		ents[i] = Entry{
+			Term:  r.term,
+			Index: firstIdx + uint64(i),
+			Type:  EntryNormal,
+			Data:  cp,
+		}
+	}
+	r.log.appendEntries(ents...)
+	lastIdx := firstIdx + uint64(len(datas)) - 1
+	if r.isVoter(r.id) {
+		r.matchIndex[r.id] = lastIdx
+		r.nextIndex[r.id] = lastIdx + 1
+	}
+	r.maybeAdvanceCommit()
+	r.bcastAppend()
+	return firstIdx, r.term, nil
+}
+
 func (r *raftCore) proposeWithIndex(data []byte) (uint64, uint64, error) {
 	if r.role != RoleLeader {
 		return 0, 0, ErrNotLeader
