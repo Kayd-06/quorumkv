@@ -30,6 +30,12 @@ type raftCore struct {
 	// Outbound messages queued for the next Ready.
 	msgs []Message
 
+	// ReadIndex linearizable read confirmation state.
+	noopIndex    uint64
+	nextReadID   uint64
+	pendingReads []*pendingRead
+	readStates   []ReadState
+
 	// Timing (logical ticks).
 	electionTick              int
 	heartbeatTick             int
@@ -40,6 +46,13 @@ type raftCore struct {
 	maxEntriesPerMsg int
 	preVote          bool
 	rng              *rand.Rand
+}
+
+type pendingRead struct {
+	id    uint64
+	index uint64
+	ctx   []byte
+	acks  map[NodeID]bool
 }
 
 func newRaftCore(cfg Config) (*raftCore, error) {
@@ -156,8 +169,13 @@ func (r *raftCore) tick() {
 
 // propose appends a client command to the leader's log and triggers replication.
 func (r *raftCore) propose(data []byte) error {
+	_, _, err := r.proposeWithIndex(data)
+	return err
+}
+
+func (r *raftCore) proposeWithIndex(data []byte) (uint64, uint64, error) {
 	if r.role != RoleLeader {
-		return ErrNotLeader
+		return 0, 0, ErrNotLeader
 	}
 	idx := r.log.lastIndex() + 1
 	r.log.appendEntries(Entry{
@@ -171,10 +189,86 @@ func (r *raftCore) propose(data []byte) error {
 
 	if len(r.peers) == 1 {
 		r.maybeAdvanceCommit()
-		return nil
+		return idx, r.term, nil
 	}
 	r.bcastAppend()
+	return idx, r.term, nil
+}
+
+func (r *raftCore) committedInCurrentTerm() bool {
+	if r.log.committed == 0 {
+		return false
+	}
+	t, err := r.log.term(r.log.committed)
+	return err == nil && t == r.term
+}
+
+// readIndex initiates a linearizable ReadIndex confirmation (Raft section 6.4).
+func (r *raftCore) readIndex(ctx []byte) error {
+	if r.role != RoleLeader {
+		return ErrNotLeader
+	}
+	ctxCopy := append([]byte(nil), ctx...)
+	readIdx := r.log.committed
+	if !r.committedInCurrentTerm() && r.noopIndex > readIdx {
+		readIdx = r.noopIndex
+	}
+	if len(r.peers) == 1 {
+		r.readStates = append(r.readStates, ReadState{
+			Index:      readIdx,
+			RequestCtx: ctxCopy,
+		})
+		return nil
+	}
+	r.nextReadID++
+	reqID := r.nextReadID
+	r.pendingReads = append(r.pendingReads, &pendingRead{
+		id:    reqID,
+		index: readIdx,
+		ctx:   ctxCopy,
+		acks:  map[NodeID]bool{r.id: true},
+	})
+	r.bcastReadConfirm(reqID)
 	return nil
+}
+
+func (r *raftCore) bcastReadConfirm(readReqID uint64) {
+	for _, peer := range r.peers {
+		if peer == r.id {
+			continue
+		}
+		r.sendAppendWithReadID(peer, readReqID)
+	}
+}
+
+func (r *raftCore) ackReadIndex(from NodeID, readReqID uint64) {
+	if readReqID == 0 || len(r.pendingReads) == 0 {
+		return
+	}
+	for _, pr := range r.pendingReads {
+		if pr.id <= readReqID {
+			pr.acks[from] = true
+		}
+	}
+	r.flushConfirmedReads()
+}
+
+func (r *raftCore) flushConfirmedReads() {
+	if len(r.pendingReads) == 0 || !r.committedInCurrentTerm() {
+		return
+	}
+	rem := r.pendingReads[:0]
+	for _, pr := range r.pendingReads {
+		if len(pr.acks) >= r.quorum() && r.log.committed >= pr.index {
+			r.readStates = append(r.readStates, ReadState{
+				Index:      pr.index,
+				RequestCtx: pr.ctx,
+			})
+			continue
+		}
+		rem = append(rem, pr)
+	}
+	r.pendingReads = rem
 }
 
 func (r *raftCore) becomeFollower(term uint64, lead NodeID) {
@@ -187,6 +281,8 @@ func (r *raftCore) becomeFollower(term uint64, lead NodeID) {
 	r.electionElapsed = 0
 	r.heartbeatElapsed = 0
 	r.votes = make(map[NodeID]bool, len(r.peers))
+	r.pendingReads = nil
+	r.noopIndex = 0
 	r.resetRandomizedElectionTimeout()
 }
 
@@ -267,6 +363,8 @@ func (r *raftCore) becomeLeader() {
 	}
 
 	noopIdx := lastIdx + 1
+	r.noopIndex = noopIdx
+	r.pendingReads = nil
 	r.log.appendEntries(Entry{
 		Term:  r.term,
 		Index: noopIdx,
@@ -453,6 +551,7 @@ func (r *raftCore) handleAppendEntries(m Message) {
 			Success:       false,
 			ConflictTerm:  0,
 			ConflictIndex: lastIdx + 1,
+			ReadReqID:     m.ReadReqID,
 		})
 		return
 	}
@@ -468,6 +567,7 @@ func (r *raftCore) handleAppendEntries(m Message) {
 			Term:       r.term,
 			Success:    true,
 			MatchIndex: r.log.committed,
+			ReadReqID:  m.ReadReqID,
 		})
 		return
 	}
@@ -492,6 +592,7 @@ func (r *raftCore) handleAppendEntries(m Message) {
 			Success:       false,
 			ConflictTerm:  prevTerm,
 			ConflictIndex: conflictIdx,
+			ReadReqID:     m.ReadReqID,
 		})
 		return
 	}
@@ -517,6 +618,7 @@ func (r *raftCore) handleAppendEntries(m Message) {
 		Term:       r.term,
 		Success:    true,
 		MatchIndex: lastNewIndex,
+		ReadReqID:  m.ReadReqID,
 	})
 }
 
@@ -527,6 +629,10 @@ func (r *raftCore) handleAppendEntriesResp(m Message) {
 	}
 	if r.role != RoleLeader || m.Term < r.term {
 		return
+	}
+
+	if m.ReadReqID != 0 {
+		r.ackReadIndex(m.From, m.ReadReqID)
 	}
 
 	if m.Success {
@@ -678,6 +784,10 @@ func (r *raftCore) bcastAppend() {
 }
 
 func (r *raftCore) sendAppend(to NodeID) {
+	r.sendAppendWithReadID(to, 0)
+}
+
+func (r *raftCore) sendAppendWithReadID(to NodeID, readReqID uint64) {
 	next := r.nextIndex[to]
 	if next < 1 {
 		next = 1
@@ -715,6 +825,7 @@ func (r *raftCore) sendAppend(to NodeID) {
 		LogTerm:      prevTerm,
 		LeaderCommit: r.log.committed,
 		Entries:      ents,
+		ReadReqID:    readReqID,
 	})
 }
 
@@ -746,6 +857,7 @@ func (r *raftCore) maybeAdvanceCommit() bool {
 	if n > r.log.committed {
 		if t, err := r.log.term(n); err == nil && t == r.term {
 			r.log.committed = n
+			r.flushConfirmedReads()
 			return true
 		}
 	}

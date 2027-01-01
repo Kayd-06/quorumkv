@@ -1,0 +1,381 @@
+package client
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Kayd-06/quorumkv/kv"
+	pb "github.com/Kayd-06/quorumkv/proto"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+)
+
+// Client is a concurrency-safe Go client for quorumkv with automatic leader
+// discovery, backoff retries on leader change, and client-session sequence
+// tracking for exactly-once writes.
+type Client struct {
+	mu       sync.RWMutex
+	addrs    []string
+	leader   string
+	conns    map[string]*grpc.ClientConn
+	clients  map[string]pb.KVClient
+	rrIdx    int
+	clientID uint64
+	seqNum   atomic.Uint64
+}
+
+// New creates a Client targeting the given gRPC server addresses.
+func New(addrs []string) (*Client, error) {
+	if len(addrs) == 0 {
+		return nil, errors.New("client: at least one endpoint address is required")
+	}
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	cid := binary.BigEndian.Uint64(b[:])
+	if cid == 0 {
+		cid = uint64(time.Now().UnixNano())
+	}
+	cp := make([]string, len(addrs))
+	copy(cp, addrs)
+	return &Client{
+		addrs:    cp,
+		leader:   cp[0],
+		conns:    make(map[string]*grpc.ClientConn, len(cp)),
+		clients:  make(map[string]pb.KVClient, len(cp)),
+		clientID: cid,
+	}, nil
+}
+
+// Close closes all cached gRPC connections.
+func (c *Client) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var firstErr error
+	for addr, conn := range c.conns {
+		if err := conn.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		delete(c.conns, addr)
+		delete(c.clients, addr)
+	}
+	return firstErr
+}
+
+func (c *Client) getClient(addr string) (pb.KVClient, error) {
+	c.mu.RLock()
+	cl, ok := c.clients[addr]
+	c.mu.RUnlock()
+	if ok {
+		return cl, nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cl, ok := c.clients[addr]; ok {
+		return cl, nil
+	}
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, err
+	}
+	cl = pb.NewKVClient(conn)
+	c.conns[addr] = conn
+	c.clients[addr] = cl
+	return cl, nil
+}
+
+func (c *Client) pickAddr() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.leader != "" {
+		return c.leader
+	}
+	return c.addrs[0]
+}
+
+func (c *Client) setLeader(addr string) {
+	if addr == "" {
+		return
+	}
+	c.mu.Lock()
+	c.leader = addr
+	c.mu.Unlock()
+}
+
+func (c *Client) rotateAddr(failed string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.rrIdx = (c.rrIdx + 1) % len(c.addrs)
+	next := c.addrs[c.rrIdx]
+	if next == failed && len(c.addrs) > 1 {
+		c.rrIdx = (c.rrIdx + 1) % len(c.addrs)
+		next = c.addrs[c.rrIdx]
+	}
+	c.leader = next
+	return next
+}
+
+func sleepBackoff(ctx context.Context, attempt int) error {
+	d := 20 * time.Millisecond * (1 << min(attempt, 5))
+	if d > 500*time.Millisecond {
+		d = 500 * time.Millisecond
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// Put writes key=value with exactly-once session semantics.
+func (c *Client) Put(ctx context.Context, key string, value []byte) error {
+	seq := c.seqNum.Add(1)
+	addr := c.pickAddr()
+	for attempt := 0; ; attempt++ {
+		cl, err := c.getClient(addr)
+		if err != nil {
+			return err
+		}
+		rpcCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		resp, err := cl.Put(rpcCtx, &pb.PutRequest{
+			Key:      key,
+			Value:    value,
+			ClientId: c.clientID,
+			SeqNum:   seq,
+		})
+		cancel()
+		if err == nil && !resp.NotLeader {
+			c.setLeader(addr)
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil && resp.LeaderHint != nil && resp.LeaderHint.LeaderAddr != "" && resp.LeaderHint.LeaderAddr != addr {
+			addr = resp.LeaderHint.LeaderAddr
+			c.setLeader(addr)
+			continue
+		}
+		addr = c.rotateAddr(addr)
+		if err := sleepBackoff(ctx, attempt); err != nil {
+			return err
+		}
+	}
+}
+
+// GetOption configures a Get or Scan read.
+type GetOption func(*readOpts)
+
+type readOpts struct {
+	stale bool
+}
+
+// WithStale opts into a serializable/stale read served directly from any node's
+// local applied state machine without ReadIndex confirmation.
+func WithStale() GetOption {
+	return func(o *readOpts) { o.stale = true }
+}
+
+// Get reads key (linearizable by default; pass WithStale() for opt-in stale reads).
+func (c *Client) Get(ctx context.Context, key string, opts ...GetOption) ([]byte, bool, error) {
+	var ro readOpts
+	for _, fn := range opts {
+		fn(&ro)
+	}
+	addr := c.pickAddr()
+	for attempt := 0; ; attempt++ {
+		cl, err := c.getClient(addr)
+		if err != nil {
+			return nil, false, err
+		}
+		rpcCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		resp, err := cl.Get(rpcCtx, &pb.GetRequest{Key: key, Stale: ro.stale})
+		cancel()
+		if err == nil && !resp.NotLeader {
+			if !ro.stale {
+				c.setLeader(addr)
+			}
+			return resp.Value, resp.Found, nil
+		}
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		if err == nil && resp.LeaderHint != nil && resp.LeaderHint.LeaderAddr != "" && resp.LeaderHint.LeaderAddr != addr {
+			addr = resp.LeaderHint.LeaderAddr
+			c.setLeader(addr)
+			continue
+		}
+		addr = c.rotateAddr(addr)
+		if err := sleepBackoff(ctx, attempt); err != nil {
+			return nil, false, err
+		}
+	}
+}
+
+// Delete removes key with exactly-once session semantics.
+func (c *Client) Delete(ctx context.Context, key string) (bool, error) {
+	seq := c.seqNum.Add(1)
+	addr := c.pickAddr()
+	for attempt := 0; ; attempt++ {
+		cl, err := c.getClient(addr)
+		if err != nil {
+			return false, err
+		}
+		rpcCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		resp, err := cl.Delete(rpcCtx, &pb.DeleteRequest{
+			Key:      key,
+			ClientId: c.clientID,
+			SeqNum:   seq,
+		})
+		cancel()
+		if err == nil && !resp.NotLeader {
+			c.setLeader(addr)
+			return resp.Deleted, nil
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if err == nil && resp.LeaderHint != nil && resp.LeaderHint.LeaderAddr != "" && resp.LeaderHint.LeaderAddr != addr {
+			addr = resp.LeaderHint.LeaderAddr
+			c.setLeader(addr)
+			continue
+		}
+		addr = c.rotateAddr(addr)
+		if err := sleepBackoff(ctx, attempt); err != nil {
+			return false, err
+		}
+	}
+}
+
+// CASResult holds the outcome of CompareAndSwap.
+type CASResult struct {
+	Swapped       bool
+	CurrentExists bool
+	CurrentValue  []byte
+}
+
+// CompareAndSwap atomically updates key to newVal if its current state matches
+// (expectedExists, expectedVal), with exactly-once session semantics.
+func (c *Client) CompareAndSwap(ctx context.Context, key string, expectedExists bool, expectedVal, newVal []byte) (CASResult, error) {
+	seq := c.seqNum.Add(1)
+	addr := c.pickAddr()
+	for attempt := 0; ; attempt++ {
+		cl, err := c.getClient(addr)
+		if err != nil {
+			return CASResult{}, err
+		}
+		rpcCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		resp, err := cl.CompareAndSwap(rpcCtx, &pb.CASRequest{
+			Key:            key,
+			ExpectedExists: expectedExists,
+			ExpectedValue:  expectedVal,
+			NewValue:       newVal,
+			ClientId:       c.clientID,
+			SeqNum:         seq,
+		})
+		cancel()
+		if err == nil && !resp.NotLeader {
+			c.setLeader(addr)
+			return CASResult{
+				Swapped:       resp.Swapped,
+				CurrentExists: resp.CurrentExists,
+				CurrentValue:  resp.CurrentValue,
+			}, nil
+		}
+		if ctx.Err() != nil {
+			return CASResult{}, ctx.Err()
+		}
+		if err == nil && resp.LeaderHint != nil && resp.LeaderHint.LeaderAddr != "" && resp.LeaderHint.LeaderAddr != addr {
+			addr = resp.LeaderHint.LeaderAddr
+			c.setLeader(addr)
+			continue
+		}
+		addr = c.rotateAddr(addr)
+		if err := sleepBackoff(ctx, attempt); err != nil {
+			return CASResult{}, err
+		}
+	}
+}
+
+// Scan returns sorted key-value items matching prefix and [startKey, endKey).
+func (c *Client) Scan(ctx context.Context, prefix, startKey, endKey string, limit int, opts ...GetOption) ([]kv.Item, error) {
+	var ro readOpts
+	for _, fn := range opts {
+		fn(&ro)
+	}
+	addr := c.pickAddr()
+	for attempt := 0; ; attempt++ {
+		cl, err := c.getClient(addr)
+		if err != nil {
+			return nil, err
+		}
+		rpcCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		resp, err := cl.Scan(rpcCtx, &pb.ScanRequest{
+			Prefix:   prefix,
+			StartKey: startKey,
+			EndKey:   endKey,
+			Limit:    uint32(max(0, limit)),
+			Stale:    ro.stale,
+		})
+		cancel()
+		if err == nil && !resp.NotLeader {
+			if !ro.stale {
+				c.setLeader(addr)
+			}
+			items := make([]kv.Item, len(resp.Items))
+			for i, it := range resp.Items {
+				items[i] = kv.Item{Key: it.Key, Value: it.Value}
+			}
+			return items, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err == nil && resp.LeaderHint != nil && resp.LeaderHint.LeaderAddr != "" && resp.LeaderHint.LeaderAddr != addr {
+			addr = resp.LeaderHint.LeaderAddr
+			c.setLeader(addr)
+			continue
+		}
+		addr = c.rotateAddr(addr)
+		if err := sleepBackoff(ctx, attempt); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// Status queries cluster status from the specified endpoint (or any reachable
+// endpoint if targetAddr is empty).
+func (c *Client) Status(ctx context.Context, targetAddr string) (*pb.StatusResponse, error) {
+	addrs := c.addrs
+	if targetAddr != "" {
+		addrs = []string{targetAddr}
+	}
+	var lastErr error
+	for _, addr := range addrs {
+		cl, err := c.getClient(addr)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		rpcCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		resp, err := cl.Status(rpcCtx, &pb.StatusRequest{})
+		cancel()
+		if err == nil {
+			if resp.LeaderAddr != "" {
+				c.setLeader(resp.LeaderAddr)
+			}
+			return resp, nil
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("client: status failed: %w", lastErr)
+}

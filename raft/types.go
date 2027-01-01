@@ -196,6 +196,7 @@ type Message struct {
 	MatchIndex    uint64
 	ConflictTerm  uint64 // Term of conflicting entry (0 if follower log is too short)
 	ConflictIndex uint64 // First index of ConflictTerm, or follower's len(log)+1
+	ReadReqID     uint64 // Non-zero when confirming leadership for a ReadIndex round
 }
 
 // Clone returns a deep copy of the message.
@@ -224,6 +225,13 @@ func (m Message) Clone() Message {
 //  3. Send Messages via Transport.
 //  4. Apply Snapshot (if non-empty) and CommittedEntries to the state machine.
 //  5. Call Advance(rd) to notify Raft that the Ready has been processed.
+// ReadState confirms that leadership was verified by a quorum at Index and
+// that a linearizable read for RequestCtx may be served once applied >= Index.
+type ReadState struct {
+	Index      uint64
+	RequestCtx []byte
+}
+
 type Ready struct {
 	SoftState        *SoftState
 	HardState        HardState
@@ -232,6 +240,7 @@ type Ready struct {
 	Entries          []Entry
 	CommittedEntries []Entry
 	Messages         []Message
+	ReadStates       []ReadState
 }
 
 // ApplyMsg is delivered on a Node's apply channel for each committed command

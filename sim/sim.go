@@ -110,6 +110,7 @@ type Cluster struct {
 	crashed     map[raft.NodeID]bool
 	lastApplied map[raft.NodeID]uint64
 	smDigest    map[raft.NodeID][32]byte
+	readStates  map[raft.NodeID][]raft.ReadState
 
 	// blocked[from][to] == true drops traffic from -> to.
 	blocked map[raft.NodeID]map[raft.NodeID]bool
@@ -159,6 +160,7 @@ func NewCluster(cfg Config) (*Cluster, error) {
 		crashed:       make(map[raft.NodeID]bool, cfg.NumNodes),
 		lastApplied:   make(map[raft.NodeID]uint64, cfg.NumNodes),
 		smDigest:      make(map[raft.NodeID][32]byte, cfg.NumNodes),
+		readStates:    make(map[raft.NodeID][]raft.ReadState, cfg.NumNodes),
 		blocked:       make(map[raft.NodeID]map[raft.NodeID]bool, cfg.NumNodes),
 		leaderByTerm:  make(map[uint64]raft.NodeID),
 		committed:     make(map[uint64]committedRecord),
@@ -297,6 +299,24 @@ func (c *Cluster) Propose(id raft.NodeID, data []byte) error {
 		return err
 	}
 	return c.checkInvariants()
+}
+
+// ReadIndex initiates a linearizable ReadIndex confirmation on node id.
+func (c *Cluster) ReadIndex(id raft.NodeID, ctx []byte) error {
+	if c.crashed[id] {
+		return raft.ErrStopped
+	}
+	if err := c.nodes[id].ReadIndex(ctx); err != nil {
+		return err
+	}
+	return c.drainNode(id, false)
+}
+
+// PopReadStates returns and clears all confirmed ReadStates accumulated on node id.
+func (c *Cluster) PopReadStates(id raft.NodeID) []raft.ReadState {
+	out := c.readStates[id]
+	c.readStates[id] = nil
+	return out
 }
 
 // ProposeToLeader submits data to the current highest-term live leader.
@@ -695,6 +715,10 @@ func (c *Cluster) drainNode(id raft.NodeID, injectFaults bool) error {
 			}
 		}
 		c.committedWatermark = status.CommitIndex
+	}
+
+	if len(rd.ReadStates) > 0 {
+		c.readStates[id] = append(c.readStates[id], rd.ReadStates...)
 	}
 
 	// 6. Advance RawNode.
