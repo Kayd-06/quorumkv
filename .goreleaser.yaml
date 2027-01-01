@@ -37,10 +37,11 @@ builds:
 
 archives:
   - id: default
-    builds:
+    ids:
       - quorumkv
       - qkvctl
-    format: tar.gz
+    formats:
+      - tar.gz
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - LICENSE
