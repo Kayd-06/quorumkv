@@ -431,7 +431,7 @@ func (c *Cluster) CompactNode(id raft.NodeID) error {
 		Metadata: raft.SnapshotMetadata{
 			Index:     idx,
 			Term:      term,
-			ConfState: c.nodes[id].ConfState(),
+			ConfState: c.nodes[id].ConfStateAt(idx),
 		},
 		Data: append([]byte(nil), d[:]...),
 	}

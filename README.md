@@ -187,10 +187,10 @@ Measured in a Linux 6.12 x86_64 container (8 vCPUs, Intel Xeon, 15 GiB RAM, ext4
 - **Leader Failover Time** (3-node localhost, `fsync=true`, `tick=30ms`, `election=10 ticks`, 5 trials — `SIGKILL`/stop leader until first successful client `PUT`):
   - `min = 423 ms`, `p50 = 433 ms`, `max = 926 ms`.
 - **Live Membership Changes (3-node localhost, `fsync=true`, `tick=30ms`, `election=10 ticks`)**:
-  - **Learner catch-up for 8 MiB via `InstallSnapshot` + promotion**: `132 ms`.
-  - **Leader removal write-unavailability window (3 trials, without transfer)**: `min = 431 ms`, `p50 = 431 ms`, `max = 432 ms`.
-  - **Leader removal write-unavailability window (3 trials, with `TimeoutNow` transfer)**: `min = 7 ms`, `p50 = 8 ms`, `max = 10 ms` (~54x lower median unavailability).
-- **Membership deterministic simulation sweep**: 1,200 seeds (random `AddLearner`, `Promote`, `RemoveNode` including leader removal, `TransferLeader`, partitions, crashes, compaction), **1,946,805 Raft steps checked**, **2,540 conf changes**, **1,697 leader transfers**, **11,589 compactions**, **2,496 snapshots installed**, **0 invariant violations** (including Config Safety / no disjoint majorities).
+  - **Learner catch-up for 8 MiB via `InstallSnapshot` + promotion**: `329 ms` on the latest run (earlier runs on this box ranged `132–333 ms`).
+  - **Leader removal write-unavailability window (3 trials, without transfer)**: `min = 431 ms`, `p50 = 932 ms`, `max = 934 ms` (about one to two election timeouts; an earlier run measured p50 `431 ms`).
+  - **Leader removal write-unavailability window (3 trials, with `TimeoutNow` transfer)**: `min = 27 ms`, `p50 = 27 ms`, `max = 28 ms` (earlier runs measured p50 `8–27 ms`), roughly 30x lower median unavailability than waiting for an election.
+- **Membership deterministic simulation sweep**: 1,200 seeds (random `AddLearner`, `Promote`, `RemoveNode` including leader removal, `TransferLeader`, partitions, crashes, compaction), **1,893,648 Raft steps checked**, **2,495 conf changes**, **1,693 leader transfers**, **11,511 compactions**, **2,469 snapshots installed**, **0 invariant violations** (including Config Safety / no disjoint majorities).
 
 ### Core Raft, WAL & Simulation (PR #1–#2 baselines)
 

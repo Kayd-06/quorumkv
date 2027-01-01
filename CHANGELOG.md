@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Membership rollback after local compaction: `recomputeConfState` used a cached bootstrap/startup `baseConf`, so a follower that had locally compacted past committed `ConfChange` entries and later truncated a conflicting suffix reverted to the bootstrap voter set (CI seed 1097: node 2 showed voters `[1 2 3]` while its snapshot said `[2 3 4]`). The snapshot-boundary configuration is now read from storage on each recompute, and local snapshots record `ConfStateAt(index)` so they do not capture later uncommitted configuration changes. Added `TestMembershipRegressionSeed1097`.
+
 ### Added
 - Live single-server cluster membership changes (Raft dissertation §4.1) in `raft/`, `wal/`, `proto/`, `server/`, `client/`, and `cmd/`:
   - `EntryConfChange` entries take effect immediately on append (with deterministic rollback on log truncation via `recomputeConfState`), carry the full resulting `ConfState` for crash-safe log-replay joins, and persist `ConfState` (`Voters`, `Learners`, `Addresses`) in `wal/` v2 snapshots (`QSN2`, backward-compatible with `QSN1`).

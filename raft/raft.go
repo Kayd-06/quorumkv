@@ -10,7 +10,7 @@ type raftCore struct {
 	voters           map[NodeID]bool
 	learners         map[NodeID]bool
 	addresses        map[NodeID]string
-	baseConf         ConfState // Snapshot or initial config; recomputeConfState replays log ConfChanges on top.
+	initialConf      ConfState // Bootstrap config used when no snapshot exists; snapshot ConfState is read live otherwise.
 	pendingConfIndex uint64
 	removed          bool
 	everMember       bool
@@ -107,7 +107,7 @@ func newRaftCore(cfg Config) (*raftCore, error) {
 		voters:            make(map[NodeID]bool),
 		learners:          make(map[NodeID]bool),
 		addresses:         make(map[NodeID]string),
-		baseConf:          baseConf.Clone(),
+		initialConf:       baseConf.Clone(),
 		everMember:        !cfg.Join,
 		role:              RoleFollower,
 		term:              hs.Term,
@@ -268,23 +268,38 @@ func (r *raftCore) syncLeaderProgressMaps() {
 	}
 }
 
+// snapshotBaseConf returns the membership at the current snapshot boundary.
+// The snapshot is read from storage on every call so that a *local* compaction
+// (which writes a snapshot directly to Storage, outside the Raft core) is
+// reflected immediately. Caching this value caused a real bug: after local
+// compaction discarded committed ConfChange entries, a later log truncation
+// recomputed membership from the bootstrap configuration.
+func (r *raftCore) snapshotBaseConf() ConfState {
+	snap, err := r.log.snapshot()
+	if err == nil && !snap.IsEmpty() && (len(snap.Metadata.ConfState.Voters) > 0 || len(snap.Metadata.ConfState.Learners) > 0) {
+		return snap.Metadata.ConfState.Clone()
+	}
+	return r.initialConf.Clone()
+}
+
 // recomputeConfState rebuilds active voters/learners/addresses deterministically
-// from baseConf plus every EntryConfChange currently in the log.
+// from the snapshot-boundary configuration plus every EntryConfChange currently in the log.
 func (r *raftCore) recomputeConfState() {
 	clear(r.voters)
 	clear(r.learners)
 	clear(r.addresses)
 	r.pendingConfIndex = 0
 
-	for _, id := range r.baseConf.Voters {
+	base := r.snapshotBaseConf()
+	for _, id := range base.Voters {
 		r.voters[id] = true
 	}
-	for _, id := range r.baseConf.Learners {
+	for _, id := range base.Learners {
 		if !r.voters[id] {
 			r.learners[id] = true
 		}
 	}
-	for id, addr := range r.baseConf.Addresses {
+	for id, addr := range base.Addresses {
 		r.addresses[id] = addr
 	}
 
@@ -302,6 +317,96 @@ func (r *raftCore) recomputeConfState() {
 			}
 		}
 	}
+}
+
+// confStateAt returns the membership in effect at log index idx, i.e. the
+// snapshot-boundary configuration plus ConfChange entries with index <= idx.
+// Snapshots must record the configuration at their own index: configuration
+// changes take effect on append, so the live configuration may already include
+// a later, still-uncommitted change that could be truncated.
+func (r *raftCore) confStateAt(idx uint64) ConfState {
+	snap, _ := r.log.snapshot()
+	if !snap.IsEmpty() && idx <= snap.Metadata.Index {
+		return r.snapshotBaseConf()
+	}
+	base := r.snapshotBaseConf()
+	voters := map[NodeID]bool{}
+	learners := map[NodeID]bool{}
+	addrs := map[NodeID]string{}
+	for _, id := range base.Voters {
+		voters[id] = true
+	}
+	for _, id := range base.Learners {
+		if !voters[id] {
+			learners[id] = true
+		}
+	}
+	for id, a := range base.Addresses {
+		addrs[id] = a
+	}
+	first := r.log.firstIndex()
+	last := min(idx, r.log.lastIndex())
+	if last >= first {
+		ents, err := r.log.slice(first, last+1)
+		if err == nil {
+			for _, e := range ents {
+				if e.Type != EntryConfChange {
+					continue
+				}
+				cc, err := DecodeConfChange(e.Data)
+				if err != nil {
+					continue
+				}
+				if cc.ResultingState != nil {
+					clear(voters)
+					clear(learners)
+					clear(addrs)
+					for _, id := range cc.ResultingState.Voters {
+						voters[id] = true
+					}
+					for _, id := range cc.ResultingState.Learners {
+						if !voters[id] {
+							learners[id] = true
+						}
+					}
+					for id, a := range cc.ResultingState.Addresses {
+						addrs[id] = a
+					}
+					continue
+				}
+				switch cc.Type {
+				case ConfChangeAddLearner:
+					if !voters[cc.NodeID] {
+						learners[cc.NodeID] = true
+					}
+					if len(cc.Context) > 0 {
+						addrs[cc.NodeID] = string(cc.Context)
+					}
+				case ConfChangeAddNode:
+					delete(learners, cc.NodeID)
+					voters[cc.NodeID] = true
+					if len(cc.Context) > 0 {
+						addrs[cc.NodeID] = string(cc.Context)
+					}
+				case ConfChangeRemoveNode:
+					delete(voters, cc.NodeID)
+					delete(learners, cc.NodeID)
+					delete(addrs, cc.NodeID)
+				}
+			}
+		}
+	}
+	out := ConfState{}
+	for id := range voters {
+		out.Voters = append(out.Voters, id)
+	}
+	for id := range learners {
+		out.Learners = append(out.Learners, id)
+	}
+	if len(addrs) > 0 {
+		out.Addresses = addrs
+	}
+	return out.Clone()
 }
 
 func (r *raftCore) checkSelfRemovedOnCommit() {
@@ -1151,7 +1256,6 @@ func (r *raftCore) handleInstallSnapshot(m Message) {
 
 	r.log.restore(snap)
 	if len(snap.Metadata.ConfState.Voters) > 0 || len(snap.Metadata.ConfState.Learners) > 0 {
-		r.baseConf = snap.Metadata.ConfState.Clone()
 		r.recomputeConfState()
 		r.checkSelfRemovedOnCommit()
 	}

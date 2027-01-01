@@ -730,7 +730,7 @@ func (s *Server) maybeTakeSnapshot() {
 	if err != nil {
 		return
 	}
-	cs := s.rn.ConfState()
+	cs := s.rn.ConfStateAt(idx)
 	// Ensure ConfState.Addresses has all known member addresses.
 	if cs.Addresses == nil {
 		cs.Addresses = make(map[raft.NodeID]string)

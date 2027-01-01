@@ -38,6 +38,13 @@ func (rn *RawNode) ConfState() ConfState {
 	return rn.raft.confState()
 }
 
+// ConfStateAt returns the membership in effect at log index idx. Use it when
+// writing a local snapshot at idx so the snapshot records the configuration as
+// of that index rather than later uncommitted configuration changes.
+func (rn *RawNode) ConfStateAt(idx uint64) ConfState {
+	return rn.raft.confStateAt(idx)
+}
+
 // Removed reports whether this node has committed a configuration excluding itself.
 func (rn *RawNode) Removed() bool {
 	return rn.raft.removed
