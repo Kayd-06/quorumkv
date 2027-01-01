@@ -106,6 +106,44 @@ curl http://127.0.0.1:8081/readyz
 curl http://127.0.0.1:8081/metrics
 ```
 
+## Live Cluster Membership Changes
+
+`quorumkv` implements **single-server membership changes** (Raft dissertation §4.1) rather than joint consensus (§4.3):
+
+- **Why single-server changes?** Adding or removing at most one voter at a time guarantees mathematically that any majority of $C_{\text{old}}$ and any majority of $C_{\text{new}}$ overlap by at least one server, while keeping a single active configuration (`Voters`, `Learners`) instead of dual-quorum `C_old,new` state.
+- **Safety rules enforced**:
+  - **One pending change at a time**: a second `ConfChange` is rejected (`ErrConfChangePending`) while `pendingConfIndex > commitIndex`.
+  - **Current-term commit prerequisite (dissertation §4.1 bug fix)**: a leader must commit at least one entry in its current term before proposing any configuration change (`ErrNotCommittedInTerm`).
+  - **Effect on append**: `EntryConfChange` takes effect immediately when appended (not when committed), with deterministic rollback on log truncation and full `ConfState` (`Voters`, `Learners`, `Addresses`) persisted in both `EntryConfChange` entries and WAL v2 snapshots (`QSN2`).
+- **Learners**: new nodes join as non-voting learners that receive log entries and snapshots without voting or counting toward quorums. `member add` adds as learner, waits until lag `<= --catchup-threshold` (default 10 entries), and auto-promotes to voter; `member add --learner` + `member promote` splits those steps explicitly.
+- **Removal & non-disruption**: removing the current leader commits the exclusion on the new voter set, broadcasts `LeaderCommit`, and steps down cleanly; removed nodes exit cleanly on their own. Active voters ignore `PreVote`/`RequestVote` from non-voters (dissertation §4.2.3) so removed nodes cannot disrupt the cluster.
+- **Leadership transfer (`MsgTimeoutNow`, §3.10)**: `leader transfer` hands off leadership in 1 RTT without waiting for an election timeout, cutting leader-removal write unavailability from ~430 ms to ~8 ms.
+
+### Growing & Shrinking a Running Cluster
+
+```bash
+# 1. Start node 4 in join mode pointing at any existing cluster member
+./bin/quorumkv --id 4 --join 127.0.0.1:9081 \
+  --grpc-addr 127.0.0.1:9084 --http-addr 127.0.0.1:8084 --data-dir /tmp/qkv4 &
+
+# 2. Add node 4 as a learner, verify, then promote (or omit --learner to auto-promote after catch-up)
+./bin/qkvctl --endpoints "$ENDPOINTS" member add --learner 4 127.0.0.1:9084
+./bin/qkvctl --endpoints "$ENDPOINTS" member list
+./bin/qkvctl --endpoints "$ENDPOINTS" member promote 4
+
+# 3. Graceful leader removal: transfer leadership first, then remove old leader
+./bin/qkvctl --endpoints "$ENDPOINTS" leader transfer
+./bin/qkvctl --endpoints "$ENDPOINTS" member remove 1
+
+# Equivalent HTTP/JSON endpoints (any node forwards to the leader):
+curl http://127.0.0.1:8081/v1/members
+curl -X POST http://127.0.0.1:8081/v1/members -H 'Content-Type: application/json' \
+  -d '{"id":4,"addr":"127.0.0.1:9084","learner":false}'
+curl -X POST http://127.0.0.1:8081/v1/members/4/promote
+curl -X POST http://127.0.0.1:8081/v1/leader/transfer -H 'Content-Type: application/json' -d '{}'
+curl -X DELETE http://127.0.0.1:8081/v1/members/1
+```
+
 ## API Reference
 
 ### gRPC (`proto/quorumkv.proto`)
@@ -115,7 +153,12 @@ curl http://127.0.0.1:8081/metrics
 - `KV.Delete(DeleteRequest{key, client_id, seq_num}) -> DeleteResponse{existed, raft_index, raft_term, leader}`
 - `KV.CompareAndSwap(CASRequest{key, expected_exists, expected_value, new_value, client_id, seq_num}) -> CASResponse{swapped, current_exists, current_value, raft_index, raft_term, leader}`
 - `KV.Scan(ScanRequest{prefix, start_key, end_key, limit, stale}) -> ScanResponse{entries, raft_index, raft_term, leader}`
-- `KV.Status(StatusRequest{}) -> StatusResponse{node_id, role, term, leader_id, leader_addr, commit_index, last_applied, snapshot_index}`
+- `KV.Status(StatusRequest{}) -> StatusResponse{node_id, role, term, leader_id, leader_addr, commit_index, last_applied, snapshot_index, peers, learners}`
+- `KV.AddMember(AddMemberRequest{node_id, addr, learner}) -> AddMemberResponse{not_leader, leader_hint}`
+- `KV.PromoteMember(PromoteMemberRequest{node_id}) -> PromoteMemberResponse{not_leader, leader_hint}`
+- `KV.RemoveMember(RemoveMemberRequest{node_id}) -> RemoveMemberResponse{not_leader, leader_hint}`
+- `KV.ListMembers(ListMembersRequest{}) -> ListMembersResponse{members, leader_id, term}`
+- `KV.TransferLeader(TransferLeaderRequest{target_id}) -> TransferLeaderResponse{not_leader, leader_hint}`
 
 ### HTTP/JSON Gateway
 
@@ -124,6 +167,7 @@ curl http://127.0.0.1:8081/metrics
 - `DELETE /v1/kv/{key}[?client_id=0&seq_num=0]`
 - `POST /v1/cas/{key}` — body `{"expected":"...","expected_exists":true,"new_value":"...","client_id":0,"seq_num":0}`
 - `GET /v1/scan?prefix=...&start=...&end=...&limit=...&stale=false`
+- `GET /v1/members`, `POST /v1/members`, `POST /v1/members/{id}/promote`, `DELETE /v1/members/{id}`, `POST /v1/leader/transfer`
 - `GET /v1/status`, `GET /healthz`, `GET /readyz`, `GET /metrics`
 
 ## Measured Numbers
@@ -142,6 +186,11 @@ Measured in a Linux 6.12 x86_64 container (8 vCPUs, Intel Xeon, 15 GiB RAM, ext4
 
 - **Leader Failover Time** (3-node localhost, `fsync=true`, `tick=30ms`, `election=10 ticks`, 5 trials — `SIGKILL`/stop leader until first successful client `PUT`):
   - `min = 423 ms`, `p50 = 433 ms`, `max = 926 ms`.
+- **Live Membership Changes (3-node localhost, `fsync=true`, `tick=30ms`, `election=10 ticks`)**:
+  - **Learner catch-up for 8 MiB via `InstallSnapshot` + promotion**: `132 ms`.
+  - **Leader removal write-unavailability window (3 trials, without transfer)**: `min = 431 ms`, `p50 = 431 ms`, `max = 432 ms`.
+  - **Leader removal write-unavailability window (3 trials, with `TimeoutNow` transfer)**: `min = 7 ms`, `p50 = 8 ms`, `max = 10 ms` (~54x lower median unavailability).
+- **Membership deterministic simulation sweep**: 1,200 seeds (random `AddLearner`, `Promote`, `RemoveNode` including leader removal, `TransferLeader`, partitions, crashes, compaction), **1,946,805 Raft steps checked**, **2,540 conf changes**, **1,697 leader transfers**, **11,589 compactions**, **2,496 snapshots installed**, **0 invariant violations** (including Config Safety / no disjoint majorities).
 
 ### Core Raft, WAL & Simulation (PR #1–#2 baselines)
 
@@ -175,8 +224,8 @@ go test -v -run TestClusterBenchmarks ./server/...
 
 - **PR #1 (merged)**: Core Raft engine (`raft/`) and deterministic fault-injecting simulation harness (`sim/`).
 - **PR #2 (merged)**: Segmented CRC32C write-ahead log (`wal/`), atomic snapshots, `InstallSnapshot` RPC, log compaction, WAL fuzzing, and extended simulator.
-- **PR #3 (current)**: Key-value state machine, exactly-once client sessions, `ReadIndex` + leader-lease + stale reads, gRPC/HTTP API, Go client, `quorumkv`/`qkvctl` binaries, Docker Compose, multi-process integration tests, and benchmarks.
-- **PR #4**: Joint-consensus or single-server membership changes.
+- **PR #3 (merged)**: Key-value state machine, exactly-once client sessions, `ReadIndex` + leader-lease + stale reads, gRPC/HTTP API, Go client, `quorumkv`/`qkvctl` binaries, Docker Compose, multi-process integration tests, and benchmarks.
+- **PR #4 (current)**: Live single-server membership changes (Raft §4.1), learners & auto-promotion, graceful removal, `TimeoutNow` leadership transfer, `--join`, `qkvctl member`/`leader` CLI, 1,200-seed membership simulation, and multi-process 3->5->4->3 integration tests.
 - **PR #5**: Linearizability verification with Porcupine under real multi-process fault injection (Jepsen-style) plus benchmarks.
 - **PR #6**: Interactive cluster visualizer dashboard, documentation site, and signed release.
 

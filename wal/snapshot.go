@@ -12,25 +12,78 @@ import (
 	"github.com/Kayd-06/quorumkv/raft"
 )
 
-var snapMagic = [4]byte{'Q', 'S', 'N', '1'}
+var (
+	snapMagicV1 = [4]byte{'Q', 'S', 'N', '1'}
+	snapMagicV2 = [4]byte{'Q', 'S', 'N', '2'}
+)
 
 const snapHeaderSize = 8 // 4B magic + 4B CRC32C
 
 func encodeSnapshot(snap raft.Snapshot) []byte {
 	voters := snap.Metadata.ConfState.Voters
-	bodyLen := 8 + 8 + 4 + len(voters)*8 + 4 + len(snap.Data)
+	learners := snap.Metadata.ConfState.Learners
+
+	// Deterministic sorted address entries.
+	type addrKV struct {
+		id   raft.NodeID
+		addr string
+	}
+	var addrs []addrKV
+	if len(snap.Metadata.ConfState.Addresses) > 0 {
+		addrs = make([]addrKV, 0, len(snap.Metadata.ConfState.Addresses))
+		for id, a := range snap.Metadata.ConfState.Addresses {
+			addrs = append(addrs, addrKV{id: id, addr: a})
+		}
+		slices.SortFunc(addrs, func(a, b addrKV) int {
+			if a.id < b.id {
+				return -1
+			}
+			if a.id > b.id {
+				return 1
+			}
+			return 0
+		})
+	}
+
+	addrBytes := 0
+	for _, a := range addrs {
+		addrBytes += 8 + 4 + len(a.addr)
+	}
+
+	bodyLen := 8 + 8 + 4 + len(voters)*8 + 4 + len(learners)*8 + 4 + addrBytes + 4 + len(snap.Data)
 	buf := make([]byte, snapHeaderSize+bodyLen)
-	copy(buf[0:4], snapMagic[:])
+	copy(buf[0:4], snapMagicV2[:])
 
 	body := buf[snapHeaderSize:]
 	binary.BigEndian.PutUint64(body[0:8], snap.Metadata.Index)
 	binary.BigEndian.PutUint64(body[8:16], snap.Metadata.Term)
-	binary.BigEndian.PutUint32(body[16:20], uint32(len(voters)))
-	off := 20
+
+	off := 16
+	binary.BigEndian.PutUint32(body[off:off+4], uint32(len(voters)))
+	off += 4
 	for _, v := range voters {
 		binary.BigEndian.PutUint64(body[off:off+8], uint64(v))
 		off += 8
 	}
+
+	binary.BigEndian.PutUint32(body[off:off+4], uint32(len(learners)))
+	off += 4
+	for _, l := range learners {
+		binary.BigEndian.PutUint64(body[off:off+8], uint64(l))
+		off += 8
+	}
+
+	binary.BigEndian.PutUint32(body[off:off+4], uint32(len(addrs)))
+	off += 4
+	for _, a := range addrs {
+		binary.BigEndian.PutUint64(body[off:off+8], uint64(a.id))
+		off += 8
+		binary.BigEndian.PutUint32(body[off:off+4], uint32(len(a.addr)))
+		off += 4
+		copy(body[off:off+len(a.addr)], a.addr)
+		off += len(a.addr)
+	}
+
 	binary.BigEndian.PutUint32(body[off:off+4], uint32(len(snap.Data)))
 	off += 4
 	copy(body[off:], snap.Data)
@@ -43,7 +96,9 @@ func decodeSnapshot(buf []byte) (raft.Snapshot, error) {
 	if len(buf) < snapHeaderSize+24 {
 		return raft.Snapshot{}, fmt.Errorf("%w: snapshot too short (%d bytes)", ErrCorrupted, len(buf))
 	}
-	if buf[0] != snapMagic[0] || buf[1] != snapMagic[1] || buf[2] != snapMagic[2] || buf[3] != snapMagic[3] {
+	isV1 := buf[0] == snapMagicV1[0] && buf[1] == snapMagicV1[1] && buf[2] == snapMagicV1[2] && buf[3] == snapMagicV1[3]
+	isV2 := buf[0] == snapMagicV2[0] && buf[1] == snapMagicV2[1] && buf[2] == snapMagicV2[2] && buf[3] == snapMagicV2[3]
+	if !isV1 && !isV2 {
 		return raft.Snapshot{}, fmt.Errorf("%w: invalid snapshot magic", ErrCorrupted)
 	}
 	wantCRC := binary.BigEndian.Uint32(buf[4:8])
@@ -68,6 +123,50 @@ func decodeSnapshot(buf []byte) (raft.Snapshot, error) {
 			off += 8
 		}
 	}
+
+	var learners []raft.NodeID
+	var addrs map[raft.NodeID]string
+	if isV2 {
+		if off+4 > uint64(len(body)) {
+			return raft.Snapshot{}, fmt.Errorf("%w: snapshot truncated at learners", ErrCorrupted)
+		}
+		numLearners := binary.BigEndian.Uint32(body[off : off+4])
+		off += 4
+		if off+uint64(numLearners)*8+4 > uint64(len(body)) {
+			return raft.Snapshot{}, fmt.Errorf("%w: snapshot learner count out of bounds", ErrCorrupted)
+		}
+		if numLearners > 0 {
+			learners = make([]raft.NodeID, numLearners)
+			for i := range numLearners {
+				learners[i] = raft.NodeID(binary.BigEndian.Uint64(body[off : off+8]))
+				off += 8
+			}
+		}
+
+		numAddrs := binary.BigEndian.Uint32(body[off : off+4])
+		off += 4
+		if numAddrs > 0 {
+			addrs = make(map[raft.NodeID]string, numAddrs)
+			for range numAddrs {
+				if off+12 > uint64(len(body)) {
+					return raft.Snapshot{}, fmt.Errorf("%w: snapshot truncated at addr header", ErrCorrupted)
+				}
+				nid := raft.NodeID(binary.BigEndian.Uint64(body[off : off+8]))
+				off += 8
+				alen := binary.BigEndian.Uint32(body[off : off+4])
+				off += 4
+				if off+uint64(alen) > uint64(len(body)) {
+					return raft.Snapshot{}, fmt.Errorf("%w: snapshot addr length out of bounds", ErrCorrupted)
+				}
+				addrs[nid] = string(body[off : off+uint64(alen)])
+				off += uint64(alen)
+			}
+		}
+	}
+
+	if off+4 > uint64(len(body)) {
+		return raft.Snapshot{}, fmt.Errorf("%w: snapshot truncated at data length", ErrCorrupted)
+	}
 	dataLen := binary.BigEndian.Uint32(body[off : off+4])
 	off += 4
 	if off+uint64(dataLen) != uint64(len(body)) {
@@ -84,7 +183,9 @@ func decodeSnapshot(buf []byte) (raft.Snapshot, error) {
 			Index: idx,
 			Term:  term,
 			ConfState: raft.ConfState{
-				Voters: voters,
+				Voters:    voters,
+				Learners:  learners,
+				Addresses: addrs,
 			},
 		},
 		Data: data,
@@ -175,7 +276,6 @@ func loadLatestSnapshot(snapDir string) (raft.Snapshot, error) {
 	if len(snaps) == 0 {
 		return raft.Snapshot{}, nil
 	}
-	// Sort descending by (index, term).
 	slices.SortFunc(snaps, func(a, b snapFile) int {
 		if a.index != b.index {
 			if a.index > b.index {

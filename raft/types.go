@@ -1,8 +1,10 @@
 package raft
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // NodeID uniquely identifies a node in a Raft cluster. Zero is reserved as "no node".
@@ -43,7 +45,201 @@ const (
 	// EntryNoop is appended by a newly elected leader (Raft section 8) so
 	// previous-term entries can be committed promptly.
 	EntryNoop
+	// EntryConfChange carries an encoded single-server ConfChange (Raft dissertation section 4.1).
+	EntryConfChange
 )
+
+// ConfChangeType identifies a single-server membership change operation.
+type ConfChangeType uint8
+
+const (
+	// ConfChangeAddNode adds a voting member (or promotes an existing learner to voter).
+	ConfChangeAddNode ConfChangeType = iota + 1
+	// ConfChangeRemoveNode removes a voter or learner from the cluster.
+	ConfChangeRemoveNode
+	// ConfChangeAddLearner adds a non-voting learner that receives log replication
+	// and snapshots without participating in elections or quorums.
+	ConfChangeAddLearner
+)
+
+// String returns a human-readable configuration change type name.
+func (c ConfChangeType) String() string {
+	switch c {
+	case ConfChangeAddNode:
+		return "AddNode"
+	case ConfChangeRemoveNode:
+		return "RemoveNode"
+	case ConfChangeAddLearner:
+		return "AddLearner"
+	default:
+		return fmt.Sprintf("ConfChangeType(%d)", c)
+	}
+}
+
+// ConfChange describes a single-server cluster membership change.
+// When proposed by a leader, ResultingState is populated with the full resulting
+// ConfState so joining nodes catching up via log replay (without a prior snapshot)
+// and restarting nodes always recover the exact membership and peer addresses.
+type ConfChange struct {
+	Type           ConfChangeType
+	NodeID         NodeID
+	Context        []byte     // Optional opaque metadata (e.g., node gRPC address).
+	ResultingState *ConfState // Populated by leader on proposeConfChange.
+}
+
+// Encode serializes ConfChange deterministically.
+func (cc ConfChange) Encode() []byte {
+	var voters, learners []NodeID
+	type addrKV struct {
+		id   NodeID
+		addr string
+	}
+	var addrs []addrKV
+	hasState := byte(0)
+	if cc.ResultingState != nil {
+		hasState = 1
+		cs := cc.ResultingState.Clone()
+		voters = cs.Voters
+		learners = cs.Learners
+		if len(cs.Addresses) > 0 {
+			addrs = make([]addrKV, 0, len(cs.Addresses))
+			for id, a := range cs.Addresses {
+				addrs = append(addrs, addrKV{id: id, addr: a})
+			}
+			slices.SortFunc(addrs, func(a, b addrKV) int {
+				if a.id < b.id {
+					return -1
+				}
+				if a.id > b.id {
+					return 1
+				}
+				return 0
+			})
+		}
+	}
+	addrBytes := 0
+	for _, a := range addrs {
+		addrBytes += 8 + 4 + len(a.addr)
+	}
+	size := 1 + 8 + 4 + len(cc.Context) + 1
+	if hasState == 1 {
+		size += 4 + len(voters)*8 + 4 + len(learners)*8 + 4 + addrBytes
+	}
+	buf := make([]byte, size)
+	buf[0] = byte(cc.Type)
+	binary.BigEndian.PutUint64(buf[1:9], uint64(cc.NodeID))
+	binary.BigEndian.PutUint32(buf[9:13], uint32(len(cc.Context)))
+	off := 13
+	copy(buf[off:off+len(cc.Context)], cc.Context)
+	off += len(cc.Context)
+	buf[off] = hasState
+	off++
+	if hasState == 1 {
+		binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(voters)))
+		off += 4
+		for _, v := range voters {
+			binary.BigEndian.PutUint64(buf[off:off+8], uint64(v))
+			off += 8
+		}
+		binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(learners)))
+		off += 4
+		for _, l := range learners {
+			binary.BigEndian.PutUint64(buf[off:off+8], uint64(l))
+			off += 8
+		}
+		binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(addrs)))
+		off += 4
+		for _, a := range addrs {
+			binary.BigEndian.PutUint64(buf[off:off+8], uint64(a.id))
+			off += 8
+			binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(a.addr)))
+			off += 4
+			copy(buf[off:off+len(a.addr)], a.addr)
+			off += len(a.addr)
+		}
+	}
+	return buf
+}
+
+// DecodeConfChange deserializes a ConfChange produced by Encode.
+func DecodeConfChange(data []byte) (ConfChange, error) {
+	if len(data) < 14 {
+		return ConfChange{}, fmt.Errorf("%w: conf change too short (%d bytes)", ErrInvalidConfChange, len(data))
+	}
+	cc := ConfChange{
+		Type:   ConfChangeType(data[0]),
+		NodeID: NodeID(binary.BigEndian.Uint64(data[1:9])),
+	}
+	ctxLen := int(binary.BigEndian.Uint32(data[9:13]))
+	off := 13
+	if off+ctxLen+1 > len(data) {
+		return ConfChange{}, fmt.Errorf("%w: conf change context out of bounds", ErrInvalidConfChange)
+	}
+	if ctxLen > 0 {
+		cc.Context = make([]byte, ctxLen)
+		copy(cc.Context, data[off:off+ctxLen])
+	}
+	off += ctxLen
+	hasState := data[off]
+	off++
+	if hasState == 1 {
+		if off+4 > len(data) {
+			return ConfChange{}, fmt.Errorf("%w: conf change truncated at voters", ErrInvalidConfChange)
+		}
+		numVoters := int(binary.BigEndian.Uint32(data[off : off+4]))
+		off += 4
+		if off+numVoters*8+4 > len(data) {
+			return ConfChange{}, fmt.Errorf("%w: conf change voters out of bounds", ErrInvalidConfChange)
+		}
+		var voters []NodeID
+		if numVoters > 0 {
+			voters = make([]NodeID, numVoters)
+			for i := range numVoters {
+				voters[i] = NodeID(binary.BigEndian.Uint64(data[off : off+8]))
+				off += 8
+			}
+		}
+		numLearners := int(binary.BigEndian.Uint32(data[off : off+4]))
+		off += 4
+		if off+numLearners*8+4 > len(data) {
+			return ConfChange{}, fmt.Errorf("%w: conf change learners out of bounds", ErrInvalidConfChange)
+		}
+		var learners []NodeID
+		if numLearners > 0 {
+			learners = make([]NodeID, numLearners)
+			for i := range numLearners {
+				learners[i] = NodeID(binary.BigEndian.Uint64(data[off : off+8]))
+				off += 8
+			}
+		}
+		numAddrs := int(binary.BigEndian.Uint32(data[off : off+4]))
+		off += 4
+		var addrs map[NodeID]string
+		if numAddrs > 0 {
+			addrs = make(map[NodeID]string, numAddrs)
+			for range numAddrs {
+				if off+12 > len(data) {
+					return ConfChange{}, fmt.Errorf("%w: conf change addr truncated", ErrInvalidConfChange)
+				}
+				nid := NodeID(binary.BigEndian.Uint64(data[off : off+8]))
+				off += 8
+				alen := int(binary.BigEndian.Uint32(data[off : off+4]))
+				off += 4
+				if off+alen > len(data) {
+					return ConfChange{}, fmt.Errorf("%w: conf change addr out of bounds", ErrInvalidConfChange)
+				}
+				addrs[nid] = string(data[off : off+alen])
+				off += alen
+			}
+		}
+		cc.ResultingState = &ConfState{
+			Voters:    voters,
+			Learners:  learners,
+			Addresses: addrs,
+		}
+	}
+	return cc, nil
+}
 
 // Entry is a single replicated log entry.
 type Entry struct {
@@ -63,19 +259,34 @@ func (e Entry) Clone() Entry {
 	return cp
 }
 
-// ConfState records the cluster membership at the time a snapshot was taken.
+// ConfState records the cluster membership (voters, learners, and optional
+// transport addresses) at a point in the log or snapshot.
 type ConfState struct {
-	Voters []NodeID
+	Voters    []NodeID
+	Learners  []NodeID
+	Addresses map[NodeID]string
 }
 
-// Clone returns a deep copy of ConfState.
+// Clone returns a deep, canonically sorted copy of ConfState.
 func (cs ConfState) Clone() ConfState {
-	if cs.Voters == nil {
-		return ConfState{}
+	var out ConfState
+	if len(cs.Voters) > 0 {
+		out.Voters = make([]NodeID, len(cs.Voters))
+		copy(out.Voters, cs.Voters)
+		slices.Sort(out.Voters)
 	}
-	cp := make([]NodeID, len(cs.Voters))
-	copy(cp, cs.Voters)
-	return ConfState{Voters: cp}
+	if len(cs.Learners) > 0 {
+		out.Learners = make([]NodeID, len(cs.Learners))
+		copy(out.Learners, cs.Learners)
+		slices.Sort(out.Learners)
+	}
+	if len(cs.Addresses) > 0 {
+		out.Addresses = make(map[NodeID]string, len(cs.Addresses))
+		for k, v := range cs.Addresses {
+			out.Addresses[k] = v
+		}
+	}
+	return out
 }
 
 // SnapshotMetadata describes the log position and membership covered by a Snapshot.
@@ -86,10 +297,10 @@ type SnapshotMetadata struct {
 }
 
 // Snapshot captures a point-in-time state machine image along with its Raft
-// metadata (last included index, term, and voter configuration).
+// metadata (last included index, term, and membership configuration).
 //
 // Note: InstallSnapshot RPCs transmit the full Snapshot in a single message;
-// chunked streaming for multi-gigabyte snapshots is not implemented in PR #2.
+// chunked streaming for multi-gigabyte snapshots is not implemented.
 type Snapshot struct {
 	Metadata SnapshotMetadata
 	Data     []byte
@@ -152,6 +363,7 @@ const (
 	MsgAppendEntriesResp
 	MsgInstallSnapshot
 	MsgInstallSnapshotResp
+	MsgTimeoutNow
 )
 
 // String returns a human-readable message type name.
@@ -173,6 +385,8 @@ func (m MessageType) String() string {
 		return "InstallSnapshot"
 	case MsgInstallSnapshotResp:
 		return "InstallSnapshotResp"
+	case MsgTimeoutNow:
+		return "TimeoutNow"
 	default:
 		return fmt.Sprintf("MessageType(%d)", m)
 	}
@@ -215,32 +429,38 @@ func (m Message) Clone() Message {
 	return cp
 }
 
-// Ready bundles state updates, unstable log entries, an optional incoming
-// snapshot, committed entries to apply, and outbound messages produced by the
-// Raft state machine.
-//
-// Callers must process a Ready in the following order:
-//  1. If !rd.Snapshot.IsEmpty(), persist it via Storage.ApplySnapshot(rd.Snapshot).
-//  2. Persist HardState and Entries to Storage (e.g. Storage.Save) when MustSync is true.
-//  3. Send Messages via Transport.
-//  4. Apply Snapshot (if non-empty) and CommittedEntries to the state machine.
-//  5. Call Advance(rd) to notify Raft that the Ready has been processed.
-// ReadState confirms that leadership was verified by a quorum at Index and
-// that a linearizable read for RequestCtx may be served once applied >= Index.
+// ReadState records a confirmed linearizable read index returned by ReadIndex.
 type ReadState struct {
 	Index      uint64
 	RequestCtx []byte
 }
 
+// Ready encapsulates state updates, outbound messages, snapshots, and committed
+// entries produced by RawNode. Callers must persist HardState, Entries, and
+// Snapshot (calling fsync when MustSync is true) before sending Messages or
+// applying CommittedEntries, and then call RawNode.Advance(rd).
 type Ready struct {
 	SoftState        *SoftState
 	HardState        HardState
-	MustSync         bool
 	Snapshot         Snapshot
 	Entries          []Entry
 	CommittedEntries []Entry
 	Messages         []Message
 	ReadStates       []ReadState
+	MustSync         bool
+	Removed          bool
+}
+
+// IsEmpty reports whether Ready carries no work.
+func (rd Ready) IsEmpty() bool {
+	return rd.SoftState == nil &&
+		rd.HardState.IsEmpty() &&
+		rd.Snapshot.IsEmpty() &&
+		len(rd.Entries) == 0 &&
+		len(rd.CommittedEntries) == 0 &&
+		len(rd.Messages) == 0 &&
+		len(rd.ReadStates) == 0 &&
+		!rd.Removed
 }
 
 // ApplyMsg is delivered on a Node's apply channel for each committed command
@@ -257,7 +477,7 @@ type ApplyMsg struct {
 	SnapshotIndex uint64
 }
 
-// Status is a point-in-time snapshot of a node's state for inspection and tests.
+// Status is a point-in-time snapshot of a node's Raft state.
 type Status struct {
 	ID            NodeID
 	Role          Role
@@ -271,18 +491,34 @@ type Status struct {
 	LastTerm      uint64
 	SnapshotIndex uint64
 	SnapshotTerm  uint64
+	ConfState     ConfState
+	Removed       bool
 }
 
 var (
-	// ErrNotLeader is returned when Propose is called on a non-leader node.
+	// ErrNotLeader is returned when a write or read-index is submitted to a non-leader.
 	ErrNotLeader = errors.New("raft: not leader")
-	// ErrStopped is returned when an operation is attempted on a stopped node.
+	// ErrStopped is returned when an operation is attempted on a stopped Node.
 	ErrStopped = errors.New("raft: node stopped")
-	// ErrCompacted is returned when requesting a log index that has been compacted.
-	ErrCompacted = errors.New("raft: log entry compacted")
+	// ErrCompacted is returned when requested log entries have been compacted into a snapshot.
+	ErrCompacted = errors.New("raft: requested index is compacted")
 	// ErrOutOfBounds is returned when requesting a log index past the end of the log.
 	ErrOutOfBounds = errors.New("raft: log index out of bounds")
 	// ErrSnapOutOfDate is returned when attempting to apply or save a snapshot
 	// older than the current compacted index.
 	ErrSnapOutOfDate = errors.New("raft: snapshot out of date")
+	// ErrConfChangePending is returned when a second membership change is proposed
+	// before the previous one has committed (Raft dissertation section 4.1).
+	ErrConfChangePending = errors.New("raft: previous configuration change is still uncommitted")
+	// ErrNotCommittedInTerm is returned when a leader attempts a configuration change
+	// before committing at least one entry in its current term (Raft dissertation section 4.1).
+	ErrNotCommittedInTerm = errors.New("raft: leader has not committed an entry in its current term")
+	// ErrCannotRemoveLastVoter is returned when attempting to remove the final voter.
+	ErrCannotRemoveLastVoter = errors.New("raft: cannot remove the last remaining voter")
+	// ErrInvalidConfChange is returned for malformed or no-op configuration changes.
+	ErrInvalidConfChange = errors.New("raft: invalid configuration change")
+	// ErrTransferInProgress is returned when a proposal arrives while leadership transfer is active.
+	ErrTransferInProgress = errors.New("raft: leadership transfer in progress")
+	// ErrInvalidTransferTarget is returned when transferring leadership to a non-voter or self.
+	ErrInvalidTransferTarget = errors.New("raft: invalid leadership transfer target")
 )

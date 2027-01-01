@@ -33,15 +33,29 @@ func toProtoMessage(m raft.Message) *pb.RaftMessage {
 		}
 	}
 	if m.Snapshot != nil && !m.Snapshot.IsEmpty() {
-		voters := make([]uint64, len(m.Snapshot.Metadata.ConfState.Voters))
-		for i, v := range m.Snapshot.Metadata.ConfState.Voters {
+		cs := m.Snapshot.Metadata.ConfState
+		voters := make([]uint64, len(cs.Voters))
+		for i, v := range cs.Voters {
 			voters[i] = uint64(v)
+		}
+		learners := make([]uint64, len(cs.Learners))
+		for i, l := range cs.Learners {
+			learners[i] = uint64(l)
+		}
+		var addrs map[uint64]string
+		if len(cs.Addresses) > 0 {
+			addrs = make(map[uint64]string, len(cs.Addresses))
+			for id, a := range cs.Addresses {
+				addrs[uint64(id)] = a
+			}
 		}
 		pm.Snapshot = &pb.RaftSnapshot{
 			Metadata: &pb.RaftSnapshotMetadata{
-				Index:  m.Snapshot.Metadata.Index,
-				Term:   m.Snapshot.Metadata.Term,
-				Voters: voters,
+				Index:     m.Snapshot.Metadata.Index,
+				Term:      m.Snapshot.Metadata.Term,
+				Voters:    voters,
+				Learners:  learners,
+				Addresses: addrs,
 			},
 			Data: m.Snapshot.Data,
 		}
@@ -77,15 +91,34 @@ func fromProtoMessage(pm *pb.RaftMessage) raft.Message {
 		}
 	}
 	if pm.Snapshot != nil && pm.Snapshot.Metadata != nil {
-		voters := make([]raft.NodeID, len(pm.Snapshot.Metadata.Voters))
-		for i, v := range pm.Snapshot.Metadata.Voters {
+		md := pm.Snapshot.Metadata
+		voters := make([]raft.NodeID, len(md.Voters))
+		for i, v := range md.Voters {
 			voters[i] = raft.NodeID(v)
+		}
+		var learners []raft.NodeID
+		if len(md.Learners) > 0 {
+			learners = make([]raft.NodeID, len(md.Learners))
+			for i, l := range md.Learners {
+				learners[i] = raft.NodeID(l)
+			}
+		}
+		var addrs map[raft.NodeID]string
+		if len(md.Addresses) > 0 {
+			addrs = make(map[raft.NodeID]string, len(md.Addresses))
+			for id, a := range md.Addresses {
+				addrs[raft.NodeID(id)] = a
+			}
 		}
 		snap := raft.Snapshot{
 			Metadata: raft.SnapshotMetadata{
-				Index:     pm.Snapshot.Metadata.Index,
-				Term:      pm.Snapshot.Metadata.Term,
-				ConfState: raft.ConfState{Voters: voters},
+				Index: md.Index,
+				Term:  md.Term,
+				ConfState: raft.ConfState{
+					Voters:    voters,
+					Learners:  learners,
+					Addresses: addrs,
+				},
 			},
 			Data: pm.Snapshot.Data,
 		}

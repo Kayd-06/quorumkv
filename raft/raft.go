@@ -1,58 +1,63 @@
 package raft
 
 import (
-	"errors"
 	"math/rand"
 	"slices"
 )
 
-// raftCore implements the single-threaded, deterministic Raft consensus
-// state machine (Ongaro & Ousterhout, 2014) with PreVote, fast log conflict
-// backoff, and InstallSnapshot replication.
 type raftCore struct {
-	id    NodeID
-	peers []NodeID
+	id               NodeID
+	voters           map[NodeID]bool
+	learners         map[NodeID]bool
+	addresses        map[NodeID]string
+	baseConf         ConfState // Snapshot or initial config; recomputeConfState replays log ConfChanges on top.
+	pendingConfIndex uint64
+	removed          bool
+	everMember       bool
 
+	role Role
 	term uint64
 	vote NodeID
-	role Role
 	lead NodeID
 
 	log *raftLog
 
-	// Leader replication state.
-	nextIndex  map[NodeID]uint64
-	matchIndex map[NodeID]uint64
+	// Volatile leader state.
+	nextIndex         map[NodeID]uint64
+	matchIndex        map[NodeID]uint64
+	inflightSnapshots map[NodeID]uint64
+	pendingRemoved    map[uint64]NodeID
+	leadTransferee    NodeID
+	transferElapsed   int
 
-	// Election vote tracking (peer ID -> granted).
-	votes map[NodeID]bool
+	// Election state.
+	votes        map[NodeID]bool
+	preVotes     map[NodeID]bool
+	preVote      bool
+	electionTick int
+	heartbeatTck int
+	maxEntPerMsg int
 
-	// Outbound messages queued for the next Ready.
-	msgs []Message
+	electionElapsed  int
+	heartbeatElapsed int
+	snapRetryElapsed int
+	randElectionTmo  int
+	rng              *rand.Rand
 
-	// ReadIndex linearizable read confirmation state.
-	noopIndex    uint64
-	nextReadID   uint64
+	// ReadIndex state (leader-only).
+	readSeq      uint64
 	pendingReads []*pendingRead
 	readStates   []ReadState
 
-	// Timing (logical ticks).
-	electionTick              int
-	heartbeatTick             int
-	electionElapsed           int
-	heartbeatElapsed          int
-	randomizedElectionTimeout int
-
-	maxEntriesPerMsg int
-	preVote          bool
-	rng              *rand.Rand
+	msgs []Message
 }
 
 type pendingRead struct {
-	id    uint64
-	index uint64
-	ctx   []byte
-	acks  map[NodeID]bool
+	id      uint64
+	index   uint64
+	ctx     []byte
+	acks    map[NodeID]bool
+	matched bool
 }
 
 func newRaftCore(cfg Config) (*raftCore, error) {
@@ -67,48 +72,272 @@ func newRaftCore(cfg Config) (*raftCore, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	peers := make([]NodeID, len(cfg.Peers))
-	copy(peers, cfg.Peers)
-	slices.Sort(peers)
-
-	maxEntries := cfg.MaxEntriesPerMsg
-	if maxEntries <= 0 {
-		maxEntries = defaultMaxEntriesPerMsg
+	snap, err := cfg.Storage.Snapshot()
+	if err != nil {
+		return nil, err
 	}
 
 	rng := cfg.Rand
 	if rng == nil {
 		rng = rand.New(rand.NewSource(int64(cfg.ID)))
 	}
+	maxEnt := cfg.MaxEntriesPerMsg
+	if maxEnt <= 0 {
+		maxEnt = defaultMaxEntriesPerMsg
+	}
+
+	var baseConf ConfState
+	if !snap.IsEmpty() && (len(snap.Metadata.ConfState.Voters) > 0 || len(snap.Metadata.ConfState.Learners) > 0) {
+		baseConf = snap.Metadata.ConfState.Clone()
+	} else if cfg.Join {
+		baseConf = ConfState{
+			Learners:  []NodeID{cfg.ID},
+			Addresses: cloneAddrs(cfg.PeerAddrs),
+		}
+	} else {
+		baseConf = ConfState{
+			Voters:    slices.Clone(cfg.Peers),
+			Learners:  slices.Clone(cfg.Learners),
+			Addresses: cloneAddrs(cfg.PeerAddrs),
+		}
+	}
 
 	r := &raftCore{
-		id:               cfg.ID,
-		peers:            peers,
-		term:             hs.Term,
-		vote:             hs.Vote,
-		role:             RoleFollower,
-		lead:             0,
-		log:              rl,
-		nextIndex:        make(map[NodeID]uint64, len(peers)),
-		matchIndex:       make(map[NodeID]uint64, len(peers)),
-		votes:            make(map[NodeID]bool, len(peers)),
-		electionTick:     cfg.ElectionTick,
-		heartbeatTick:    cfg.HeartbeatTick,
-		maxEntriesPerMsg: maxEntries,
-		preVote:          cfg.PreVote,
-		rng:              rng,
+		id:                cfg.ID,
+		voters:            make(map[NodeID]bool),
+		learners:          make(map[NodeID]bool),
+		addresses:         make(map[NodeID]string),
+		baseConf:          baseConf.Clone(),
+		everMember:        !cfg.Join,
+		role:              RoleFollower,
+		term:              hs.Term,
+		vote:              hs.Vote,
+		log:               rl,
+		preVote:           cfg.PreVote,
+		electionTick:      cfg.ElectionTick,
+		heartbeatTck:      cfg.HeartbeatTick,
+		maxEntPerMsg:      maxEnt,
+		rng:               rng,
+		nextIndex:         make(map[NodeID]uint64),
+		matchIndex:        make(map[NodeID]uint64),
+		inflightSnapshots: make(map[NodeID]uint64),
+		pendingRemoved:    make(map[uint64]NodeID),
+		votes:             make(map[NodeID]bool),
+		preVotes:          make(map[NodeID]bool),
 	}
+
+	r.recomputeConfState()
+	r.checkSelfRemovedOnCommit()
 	r.resetRandomizedElectionTimeout()
 	return r, nil
 }
 
+func cloneAddrs(m map[NodeID]string) map[NodeID]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[NodeID]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func (r *raftCore) isVoter(id NodeID) bool   { return r.voters[id] }
+func (r *raftCore) isLearner(id NodeID) bool { return r.learners[id] }
+func (r *raftCore) isMember(id NodeID) bool  { return r.voters[id] || r.learners[id] }
+
+func (r *raftCore) confState() ConfState {
+	cs := ConfState{
+		Voters:   make([]NodeID, 0, len(r.voters)),
+		Learners: make([]NodeID, 0, len(r.learners)),
+	}
+	for id := range r.voters {
+		cs.Voters = append(cs.Voters, id)
+	}
+	slices.Sort(cs.Voters)
+	for id := range r.learners {
+		cs.Learners = append(cs.Learners, id)
+	}
+	slices.Sort(cs.Learners)
+	if len(r.addresses) > 0 {
+		cs.Addresses = make(map[NodeID]string, len(r.addresses))
+		for id, addr := range r.addresses {
+			cs.Addresses[id] = addr
+		}
+	}
+	return cs
+}
+
+func (r *raftCore) allRemoteMembers() []NodeID {
+	out := make([]NodeID, 0, len(r.voters)+len(r.learners))
+	for id := range r.voters {
+		if id != r.id {
+			out = append(out, id)
+		}
+	}
+	for id := range r.learners {
+		if id != r.id {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (r *raftCore) sortedVoters() []NodeID {
+	out := make([]NodeID, 0, len(r.voters))
+	for id := range r.voters {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (r *raftCore) applyConfChangeLocal(cc ConfChange, idx uint64) {
+	if cc.ResultingState != nil {
+		clear(r.voters)
+		clear(r.learners)
+		clear(r.addresses)
+		for _, id := range cc.ResultingState.Voters {
+			r.voters[id] = true
+		}
+		for _, id := range cc.ResultingState.Learners {
+			if !r.voters[id] {
+				r.learners[id] = true
+			}
+		}
+		for id, addr := range cc.ResultingState.Addresses {
+			r.addresses[id] = addr
+		}
+	} else {
+		switch cc.Type {
+		case ConfChangeAddLearner:
+			if !r.voters[cc.NodeID] {
+				r.learners[cc.NodeID] = true
+			}
+			if len(cc.Context) > 0 {
+				r.addresses[cc.NodeID] = string(cc.Context)
+			}
+		case ConfChangeAddNode:
+			delete(r.learners, cc.NodeID)
+			r.voters[cc.NodeID] = true
+			if len(cc.Context) > 0 {
+				r.addresses[cc.NodeID] = string(cc.Context)
+			}
+		case ConfChangeRemoveNode:
+			delete(r.voters, cc.NodeID)
+			delete(r.learners, cc.NodeID)
+			delete(r.addresses, cc.NodeID)
+		}
+	}
+	if idx > r.pendingConfIndex {
+		r.pendingConfIndex = idx
+	}
+	if r.role == RoleLeader {
+		r.syncLeaderProgressMaps()
+	}
+}
+
+func (r *raftCore) syncLeaderProgressMaps() {
+	lastIdx := r.log.lastIndex()
+	for id := range r.voters {
+		if id == r.id {
+			continue
+		}
+		if _, ok := r.nextIndex[id]; !ok {
+			r.nextIndex[id] = lastIdx + 1
+			r.matchIndex[id] = 0
+		}
+	}
+	for id := range r.learners {
+		if id == r.id {
+			continue
+		}
+		if _, ok := r.nextIndex[id]; !ok {
+			r.nextIndex[id] = lastIdx + 1
+			r.matchIndex[id] = 0
+		}
+	}
+	for id := range r.nextIndex {
+		if !r.isMember(id) {
+			delete(r.nextIndex, id)
+			delete(r.matchIndex, id)
+			delete(r.inflightSnapshots, id)
+		}
+	}
+}
+
+// recomputeConfState rebuilds active voters/learners/addresses deterministically
+// from baseConf plus every EntryConfChange currently in the log.
+func (r *raftCore) recomputeConfState() {
+	clear(r.voters)
+	clear(r.learners)
+	clear(r.addresses)
+	r.pendingConfIndex = 0
+
+	for _, id := range r.baseConf.Voters {
+		r.voters[id] = true
+	}
+	for _, id := range r.baseConf.Learners {
+		if !r.voters[id] {
+			r.learners[id] = true
+		}
+	}
+	for id, addr := range r.baseConf.Addresses {
+		r.addresses[id] = addr
+	}
+
+	first := r.log.firstIndex()
+	last := r.log.lastIndex()
+	if last >= first {
+		ents, err := r.log.slice(first, last+1)
+		if err == nil {
+			for _, e := range ents {
+				if e.Type == EntryConfChange {
+					if cc, err := DecodeConfChange(e.Data); err == nil {
+						r.applyConfChangeLocal(cc, e.Index)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (r *raftCore) checkSelfRemovedOnCommit() {
+	if r.removed {
+		return
+	}
+	if len(r.voters) == 0 && len(r.learners) == 0 {
+		return
+	}
+	if r.isMember(r.id) {
+		// Mark everMember once we belong to a real cluster configuration (non-empty voters).
+		if len(r.voters) > 0 {
+			r.everMember = true
+		}
+		return
+	}
+	// A joining node that installs an older snapshot (taken before its own AddLearner
+	// entry) has everMember == false and must NOT shut down as removed.
+	if !r.everMember {
+		return
+	}
+	if r.pendingConfIndex == 0 || r.log.committed >= r.pendingConfIndex {
+		if r.role == RoleLeader {
+			r.bcastAppend()
+			r.becomeFollower(r.term, 0)
+		}
+		r.removed = true
+	}
+}
+
 func (r *raftCore) quorum() int {
-	return len(r.peers)/2 + 1
+	return len(r.voters)/2 + 1
 }
 
 func (r *raftCore) resetRandomizedElectionTimeout() {
-	r.randomizedElectionTimeout = r.electionTick + r.rng.Intn(r.electionTick)
+	r.randElectionTmo = r.electionTick + r.rng.Intn(r.electionTick)
 }
 
 func (r *raftCore) send(m Message) {
@@ -132,6 +361,8 @@ func (r *raftCore) softState() SoftState {
 }
 
 func (r *raftCore) status() Status {
+	lastIdx := r.log.lastIndex()
+	lastTerm := r.log.lastTerm()
 	snap, _ := r.log.snapshot()
 	return Status{
 		ID:            r.id,
@@ -142,32 +373,54 @@ func (r *raftCore) status() Status {
 		CommitIndex:   r.log.committed,
 		LastApplied:   r.log.applied,
 		FirstIndex:    r.log.firstIndex(),
-		LastIndex:     r.log.lastIndex(),
-		LastTerm:      r.log.lastTerm(),
+		LastIndex:     lastIdx,
+		LastTerm:      lastTerm,
 		SnapshotIndex: snap.Metadata.Index,
 		SnapshotTerm:  snap.Metadata.Term,
+		ConfState:     r.confState(),
+		Removed:       r.removed,
 	}
 }
 
-// tick advances the node's logical clock by one tick.
 func (r *raftCore) tick() {
+	if r.removed {
+		return
+	}
 	switch r.role {
 	case RoleFollower, RolePreCandidate, RoleCandidate:
+		if !r.isVoter(r.id) {
+			return
+		}
 		r.electionElapsed++
-		if r.electionElapsed >= r.randomizedElectionTimeout {
+		if r.electionElapsed >= r.randElectionTmo {
 			r.electionElapsed = 0
 			r.startCampaign()
 		}
 	case RoleLeader:
 		r.heartbeatElapsed++
-		if r.heartbeatElapsed >= r.heartbeatTick {
+		if r.leadTransferee != 0 {
+			r.transferElapsed++
+			if r.transferElapsed >= r.electionTick {
+				r.leadTransferee = 0
+				r.transferElapsed = 0
+			}
+		}
+		if len(r.inflightSnapshots) > 0 {
+			r.snapRetryElapsed++
+			if r.snapRetryElapsed >= r.electionTick {
+				r.snapRetryElapsed = 0
+				clear(r.inflightSnapshots)
+			}
+		} else {
+			r.snapRetryElapsed = 0
+		}
+		if r.heartbeatElapsed >= r.heartbeatTck {
 			r.heartbeatElapsed = 0
 			r.bcastAppend()
 		}
 	}
 }
 
-// propose appends a client command to the leader's log and triggers replication.
 func (r *raftCore) propose(data []byte) error {
 	_, _, err := r.proposeWithIndex(data)
 	return err
@@ -177,63 +430,176 @@ func (r *raftCore) proposeWithIndex(data []byte) (uint64, uint64, error) {
 	if r.role != RoleLeader {
 		return 0, 0, ErrNotLeader
 	}
+	if r.leadTransferee != 0 {
+		return 0, 0, ErrTransferInProgress
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
 	idx := r.log.lastIndex() + 1
 	r.log.appendEntries(Entry{
 		Term:  r.term,
 		Index: idx,
 		Type:  EntryNormal,
-		Data:  data,
+		Data:  cp,
 	})
-	r.matchIndex[r.id] = idx
-	r.nextIndex[r.id] = idx + 1
-
-	if len(r.peers) == 1 {
-		r.maybeAdvanceCommit()
-		return idx, r.term, nil
+	if r.isVoter(r.id) {
+		r.matchIndex[r.id] = idx
+		r.nextIndex[r.id] = idx + 1
 	}
+	r.maybeAdvanceCommit()
 	r.bcastAppend()
 	return idx, r.term, nil
 }
 
+func (r *raftCore) proposeConfChange(cc ConfChange) (uint64, uint64, error) {
+	if r.role != RoleLeader {
+		return 0, 0, ErrNotLeader
+	}
+	if r.leadTransferee != 0 {
+		return 0, 0, ErrTransferInProgress
+	}
+	if !r.committedInCurrentTerm() {
+		return 0, 0, ErrNotCommittedInTerm
+	}
+	if r.pendingConfIndex > r.log.committed {
+		return 0, 0, ErrConfChangePending
+	}
+	if cc.NodeID == 0 {
+		return 0, 0, ErrInvalidConfChange
+	}
+
+	switch cc.Type {
+	case ConfChangeAddLearner:
+		if r.isVoter(cc.NodeID) || r.isLearner(cc.NodeID) {
+			return 0, 0, ErrInvalidConfChange
+		}
+	case ConfChangeAddNode:
+		if r.isVoter(cc.NodeID) {
+			return 0, 0, ErrInvalidConfChange
+		}
+	case ConfChangeRemoveNode:
+		if !r.isMember(cc.NodeID) {
+			return 0, 0, ErrInvalidConfChange
+		}
+		if r.isVoter(cc.NodeID) && len(r.voters) <= 1 {
+			return 0, 0, ErrCannotRemoveLastVoter
+		}
+	default:
+		return 0, 0, ErrInvalidConfChange
+	}
+
+	idx := r.log.lastIndex() + 1
+	// Configuration takes effect immediately on append (dissertation section 4.1).
+	// Compute the resulting ConfState first and embed it inside the EntryConfChange
+	// so joining nodes catching up via log replay (no snapshot) get the full config.
+	prevMatch := r.matchIndex[cc.NodeID]
+	if cc.Type == ConfChangeRemoveNode && cc.NodeID != r.id {
+		r.pendingRemoved[idx] = cc.NodeID
+	}
+	cc.ResultingState = nil
+	r.applyConfChangeLocal(cc, idx)
+	_ = prevMatch
+	cs := r.confState()
+	cc.ResultingState = &cs
+	r.log.appendEntries(Entry{
+		Term:  r.term,
+		Index: idx,
+		Type:  EntryConfChange,
+		Data:  cc.Encode(),
+	})
+	if r.isVoter(r.id) {
+		r.matchIndex[r.id] = idx
+		r.nextIndex[r.id] = idx + 1
+	}
+	r.maybeAdvanceCommit()
+	if r.role == RoleLeader {
+		r.bcastAppend()
+	}
+	return idx, r.term, nil
+}
+
+func (r *raftCore) transferLeader(target NodeID) error {
+	if r.role != RoleLeader {
+		return ErrNotLeader
+	}
+	if target == 0 {
+		var best NodeID
+		var bestMatch uint64
+		for _, id := range r.sortedVoters() {
+			if id == r.id {
+				continue
+			}
+			m := r.matchIndex[id]
+			if best == 0 || m > bestMatch {
+				best = id
+				bestMatch = m
+			}
+		}
+		target = best
+	}
+	if target == 0 || target == r.id || !r.isVoter(target) {
+		return ErrInvalidTransferTarget
+	}
+	r.leadTransferee = target
+	r.transferElapsed = 0
+	if r.matchIndex[target] == r.log.lastIndex() {
+		r.sendTimeoutNow(target)
+	} else {
+		r.sendAppend(target)
+	}
+	return nil
+}
+
+func (r *raftCore) sendTimeoutNow(to NodeID) {
+	r.send(Message{
+		Type: MsgTimeoutNow,
+		To:   to,
+		Term: r.term,
+	})
+}
+
 func (r *raftCore) committedInCurrentTerm() bool {
-	if r.log.committed == 0 {
+	if r.role != RoleLeader {
 		return false
 	}
 	t, err := r.log.term(r.log.committed)
 	return err == nil && t == r.term
 }
 
-// readIndex initiates a linearizable ReadIndex confirmation (Raft section 6.4).
 func (r *raftCore) readIndex(ctx []byte) error {
 	if r.role != RoleLeader {
 		return ErrNotLeader
 	}
-	ctxCopy := append([]byte(nil), ctx...)
-	readIdx := r.log.committed
-	if !r.committedInCurrentTerm() && r.noopIndex > readIdx {
-		readIdx = r.noopIndex
+	if !r.committedInCurrentTerm() {
+		return ErrNotLeader
 	}
-	if len(r.peers) == 1 {
+	r.readSeq++
+	reqID := r.readSeq
+	cp := make([]byte, len(ctx))
+	copy(cp, ctx)
+	pr := &pendingRead{
+		id:    reqID,
+		index: r.log.committed,
+		ctx:   cp,
+		acks:  make(map[NodeID]bool),
+	}
+	if r.isVoter(r.id) {
+		pr.acks[r.id] = true
+	}
+	if len(pr.acks) >= r.quorum() {
 		r.readStates = append(r.readStates, ReadState{
-			Index:      readIdx,
-			RequestCtx: ctxCopy,
+			Index:      pr.index,
+			RequestCtx: pr.ctx,
 		})
 		return nil
 	}
-	r.nextReadID++
-	reqID := r.nextReadID
-	r.pendingReads = append(r.pendingReads, &pendingRead{
-		id:    reqID,
-		index: readIdx,
-		ctx:   ctxCopy,
-		acks:  map[NodeID]bool{r.id: true},
-	})
+	r.pendingReads = append(r.pendingReads, pr)
 	r.bcastReadConfirm(reqID)
 	return nil
 }
 
 func (r *raftCore) bcastReadConfirm(readReqID uint64) {
-	for _, peer := range r.peers {
+	for _, peer := range r.sortedVoters() {
 		if peer == r.id {
 			continue
 		}
@@ -242,56 +608,64 @@ func (r *raftCore) bcastReadConfirm(readReqID uint64) {
 }
 
 func (r *raftCore) ackReadIndex(from NodeID, readReqID uint64) {
-	if readReqID == 0 || len(r.pendingReads) == 0 {
+	if readReqID == 0 || !r.isVoter(from) {
 		return
 	}
 	for _, pr := range r.pendingReads {
 		if pr.id <= readReqID {
 			pr.acks[from] = true
+			if len(pr.acks) >= r.quorum() {
+				pr.matched = true
+			}
 		}
 	}
 	r.flushConfirmedReads()
 }
 
 func (r *raftCore) flushConfirmedReads() {
-	if len(r.pendingReads) == 0 || !r.committedInCurrentTerm() {
+	if len(r.pendingReads) == 0 {
 		return
 	}
-	rem := r.pendingReads[:0]
+	remaining := r.pendingReads[:0]
 	for _, pr := range r.pendingReads {
-		if len(pr.acks) >= r.quorum() && r.log.committed >= pr.index {
+		if pr.matched {
 			r.readStates = append(r.readStates, ReadState{
 				Index:      pr.index,
 				RequestCtx: pr.ctx,
 			})
-			continue
+		} else {
+			remaining = append(remaining, pr)
 		}
-		rem = append(rem, pr)
 	}
-	r.pendingReads = rem
+	r.pendingReads = remaining
 }
 
 func (r *raftCore) becomeFollower(term uint64, lead NodeID) {
+	r.role = RoleFollower
 	if term > r.term {
 		r.term = term
 		r.vote = 0
 	}
-	r.role = RoleFollower
 	r.lead = lead
 	r.electionElapsed = 0
 	r.heartbeatElapsed = 0
-	r.votes = make(map[NodeID]bool, len(r.peers))
+	r.leadTransferee = 0
+	r.transferElapsed = 0
+	clear(r.votes)
+	clear(r.preVotes)
 	r.pendingReads = nil
-	r.noopIndex = 0
 	r.resetRandomizedElectionTimeout()
 }
 
 func (r *raftCore) startCampaign() {
-	if r.preVote && len(r.peers) > 1 {
-		r.becomePreCandidate()
+	if !r.isVoter(r.id) || r.removed {
 		return
 	}
-	r.becomeCandidate()
+	if r.preVote {
+		r.becomePreCandidate()
+	} else {
+		r.becomeCandidate()
+	}
 }
 
 func (r *raftCore) becomePreCandidate() {
@@ -299,20 +673,24 @@ func (r *raftCore) becomePreCandidate() {
 	r.lead = 0
 	r.electionElapsed = 0
 	r.resetRandomizedElectionTimeout()
-	r.votes = make(map[NodeID]bool, len(r.peers))
-	r.votes[r.id] = true
+	clear(r.preVotes)
+	r.preVotes[r.id] = true
 
-	prospectiveTerm := r.term + 1
+	if len(r.preVotes) >= r.quorum() {
+		r.becomeCandidate()
+		return
+	}
+
 	lastIdx := r.log.lastIndex()
 	lastTerm := r.log.lastTerm()
-	for _, peer := range r.peers {
+	for _, peer := range r.sortedVoters() {
 		if peer == r.id {
 			continue
 		}
 		r.send(Message{
 			Type:     MsgPreVote,
 			To:       peer,
-			Term:     prospectiveTerm,
+			Term:     r.term + 1,
 			LogIndex: lastIdx,
 			LogTerm:  lastTerm,
 		})
@@ -320,23 +698,26 @@ func (r *raftCore) becomePreCandidate() {
 }
 
 func (r *raftCore) becomeCandidate() {
+	if !r.isVoter(r.id) || r.removed {
+		return
+	}
 	r.role = RoleCandidate
 	r.term++
 	r.vote = r.id
 	r.lead = 0
 	r.electionElapsed = 0
 	r.resetRandomizedElectionTimeout()
-	r.votes = make(map[NodeID]bool, len(r.peers))
+	clear(r.votes)
 	r.votes[r.id] = true
 
-	if r.quorum() == 1 {
+	if len(r.votes) >= r.quorum() {
 		r.becomeLeader()
 		return
 	}
 
 	lastIdx := r.log.lastIndex()
 	lastTerm := r.log.lastTerm()
-	for _, peer := range r.peers {
+	for _, peer := range r.sortedVoters() {
 		if peer == r.id {
 			continue
 		}
@@ -355,33 +736,40 @@ func (r *raftCore) becomeLeader() {
 	r.lead = r.id
 	r.heartbeatElapsed = 0
 	r.electionElapsed = 0
+	r.leadTransferee = 0
+	r.transferElapsed = 0
+	clear(r.votes)
+	clear(r.preVotes)
+	clear(r.inflightSnapshots)
+	clear(r.nextIndex)
+	clear(r.matchIndex)
 
 	lastIdx := r.log.lastIndex()
-	for _, peer := range r.peers {
+	for _, peer := range r.allRemoteMembers() {
 		r.nextIndex[peer] = lastIdx + 1
 		r.matchIndex[peer] = 0
 	}
 
+	// Append leader no-op entry (Raft section 8 & 4.1).
 	noopIdx := lastIdx + 1
-	r.noopIndex = noopIdx
-	r.pendingReads = nil
 	r.log.appendEntries(Entry{
 		Term:  r.term,
 		Index: noopIdx,
 		Type:  EntryNoop,
 	})
-	r.matchIndex[r.id] = noopIdx
-	r.nextIndex[r.id] = noopIdx + 1
-
-	if len(r.peers) == 1 {
-		r.maybeAdvanceCommit()
-		return
+	if r.isVoter(r.id) {
+		r.matchIndex[r.id] = noopIdx
+		r.nextIndex[r.id] = noopIdx + 1
 	}
+
+	r.maybeAdvanceCommit()
 	r.bcastAppend()
 }
 
-// step processes a single incoming Raft RPC message.
 func (r *raftCore) step(m Message) {
+	if r.removed {
+		return
+	}
 	switch m.Type {
 	case MsgPreVote:
 		r.handlePreVote(m)
@@ -399,227 +787,266 @@ func (r *raftCore) step(m Message) {
 		r.handleInstallSnapshot(m)
 	case MsgInstallSnapshotResp:
 		r.handleInstallSnapshotResp(m)
+	case MsgTimeoutNow:
+		r.handleTimeoutNow(m)
 	}
+}
+
+func (r *raftCore) handleTimeoutNow(m Message) {
+	if !r.isVoter(r.id) || r.removed {
+		return
+	}
+	if m.Term < r.term {
+		return
+	}
+	if m.Term > r.term {
+		r.becomeFollower(m.Term, 0)
+	}
+	r.becomeCandidate()
 }
 
 func (r *raftCore) handlePreVote(m Message) {
-	if m.Term < r.term {
-		r.send(Message{
-			Type:    MsgPreVoteResp,
-			To:      m.From,
-			Term:    r.term,
-			Granted: false,
-		})
+	if !r.isVoter(m.From) || !r.isVoter(r.id) {
 		return
+	}
+	resp := Message{
+		Type: MsgPreVoteResp,
+		To:   m.From,
+		Term: r.term,
 	}
 
 	if r.role == RoleLeader || (r.lead != 0 && r.electionElapsed < r.electionTick) {
-		r.send(Message{
-			Type:    MsgPreVoteResp,
-			To:      m.From,
-			Term:    r.term,
-			Granted: false,
-		})
+		r.send(resp)
 		return
 	}
 
-	upToDate := r.log.isUpToDate(m.LogTerm, m.LogIndex)
-	termOK := m.Term > r.term || (m.Term == r.term && (r.vote == 0 || r.vote == m.From))
-	if upToDate && termOK {
-		r.send(Message{
-			Type:    MsgPreVoteResp,
-			To:      m.From,
-			Term:    m.Term,
-			Granted: true,
-		})
+	if m.Term < r.term {
+		r.send(resp)
+		return
+	}
+	if m.Term == r.term && r.vote != 0 && r.vote != m.From {
+		r.send(resp)
 		return
 	}
 
-	r.send(Message{
-		Type:    MsgPreVoteResp,
-		To:      m.From,
-		Term:    r.term,
-		Granted: false,
-	})
+	if r.log.isUpToDate(m.LogTerm, m.LogIndex) {
+		resp.Granted = true
+		resp.Term = m.Term
+	}
+	r.send(resp)
 }
 
 func (r *raftCore) handlePreVoteResp(m Message) {
-	if r.role != RolePreCandidate {
+	if r.role != RolePreCandidate || !r.isVoter(m.From) {
 		return
 	}
-	if !m.Granted {
-		if m.Term > r.term {
-			r.becomeFollower(m.Term, 0)
-			return
+	if m.Term > r.term && !m.Granted {
+		r.becomeFollower(m.Term, 0)
+		return
+	}
+	if m.Granted && m.Term == r.term+1 {
+		r.preVotes[m.From] = true
+		if r.countGrantedVoters(r.preVotes) >= r.quorum() {
+			r.becomeCandidate()
 		}
-		r.votes[m.From] = false
-		return
-	}
-	if m.Term != r.term+1 {
-		return
-	}
-	r.votes[m.From] = true
-	if r.countGrantedVotes() >= r.quorum() {
-		r.becomeCandidate()
 	}
 }
 
 func (r *raftCore) handleRequestVote(m Message) {
-	if m.Term < r.term {
-		r.send(Message{
-			Type:    MsgRequestVoteResp,
-			To:      m.From,
-			Term:    r.term,
-			Granted: false,
-		})
+	// Ignore vote requests from non-voters (Raft dissertation section 4.2.3).
+	if !r.isVoter(m.From) || !r.isVoter(r.id) {
 		return
 	}
 	if m.Term > r.term {
 		r.becomeFollower(m.Term, 0)
 	}
 
-	canVote := (r.vote == 0 || r.vote == m.From) && r.log.isUpToDate(m.LogTerm, m.LogIndex)
-	if canVote {
-		r.vote = m.From
-		r.electionElapsed = 0
-		r.send(Message{
-			Type:    MsgRequestVoteResp,
-			To:      m.From,
-			Term:    r.term,
-			Granted: true,
-		})
+	resp := Message{
+		Type: MsgRequestVoteResp,
+		To:   m.From,
+		Term: r.term,
+	}
+	if m.Term < r.term {
+		r.send(resp)
 		return
 	}
 
-	r.send(Message{
-		Type:    MsgRequestVoteResp,
-		To:      m.From,
-		Term:    r.term,
-		Granted: false,
-	})
+	canVote := r.vote == 0 || r.vote == m.From
+	if canVote && r.log.isUpToDate(m.LogTerm, m.LogIndex) {
+		r.vote = m.From
+		r.electionElapsed = 0
+		resp.Granted = true
+	}
+	r.send(resp)
 }
 
 func (r *raftCore) handleRequestVoteResp(m Message) {
+	if !r.isVoter(m.From) {
+		return
+	}
 	if m.Term > r.term {
 		r.becomeFollower(m.Term, 0)
 		return
 	}
-	if r.role != RoleCandidate || m.Term < r.term {
+	if r.role != RoleCandidate || m.Term != r.term {
 		return
 	}
-	r.votes[m.From] = m.Granted
-	if m.Granted && r.countGrantedVotes() >= r.quorum() {
-		r.becomeLeader()
+	if m.Granted {
+		r.votes[m.From] = true
+		if r.countGrantedVoters(r.votes) >= r.quorum() {
+			r.becomeLeader()
+		}
 	}
 }
 
-func (r *raftCore) countGrantedVotes() int {
-	granted := 0
-	for _, ok := range r.votes {
-		if ok {
-			granted++
+func (r *raftCore) countGrantedVoters(votes map[NodeID]bool) int {
+	n := 0
+	for id, granted := range votes {
+		if granted && r.isVoter(id) {
+			n++
 		}
 	}
-	return granted
+	return n
+}
+
+func (r *raftCore) commitTo(idx uint64) {
+	if idx > r.log.committed {
+		r.log.committed = idx
+		if r.role == RoleLeader && len(r.pendingRemoved) > 0 {
+			for remIdx, target := range r.pendingRemoved {
+				if remIdx <= r.log.committed {
+					delete(r.pendingRemoved, remIdx)
+					r.notifyRemovedPeer(target, remIdx)
+				}
+			}
+		}
+		r.checkSelfRemovedOnCommit()
+	}
+}
+
+func (r *raftCore) notifyRemovedPeer(to NodeID, remIdx uint64) {
+	prevIdx := remIdx - 1
+	prevTerm, err := r.log.term(prevIdx)
+	if err != nil {
+		return
+	}
+	ents, err := r.log.entriesFrom(remIdx, r.maxEntPerMsg)
+	if err != nil {
+		return
+	}
+	r.send(Message{
+		Type:         MsgAppendEntries,
+		To:           to,
+		Term:         r.term,
+		LogIndex:     prevIdx,
+		LogTerm:      prevTerm,
+		Entries:      ents,
+		LeaderCommit: r.log.committed,
+	})
 }
 
 func (r *raftCore) handleAppendEntries(m Message) {
+	resp := Message{
+		Type:      MsgAppendEntriesResp,
+		To:        m.From,
+		Term:      r.term,
+		ReadReqID: m.ReadReqID,
+	}
+
 	if m.Term < r.term {
-		r.send(Message{
-			Type:    MsgAppendEntriesResp,
-			To:      m.From,
-			Term:    r.term,
-			Success: false,
-		})
+		r.send(resp)
 		return
 	}
 
-	if m.Term > r.term || r.role != RoleFollower {
+	if m.Term > r.term || r.role != RoleFollower || r.lead != m.From {
 		r.becomeFollower(m.Term, m.From)
 	} else {
-		r.lead = m.From
 		r.electionElapsed = 0
 	}
+	resp.Term = r.term
 
-	// Consistency check on (PrevLogIndex, PrevLogTerm).
-	lastIdx := r.log.lastIndex()
-	if m.LogIndex > lastIdx {
-		r.send(Message{
-			Type:          MsgAppendEntriesResp,
-			To:            m.From,
-			Term:          r.term,
-			Success:       false,
-			ConflictTerm:  0,
-			ConflictIndex: lastIdx + 1,
-			ReadReqID:     m.ReadReqID,
-		})
+	snap, _ := r.log.snapshot()
+	snapIdx := snap.Metadata.Index
+
+	// Case 1: PrevLogIndex lies strictly before our compacted snapshot boundary.
+	if m.LogIndex < snapIdx {
+		lastNew := m.LogIndex + uint64(len(m.Entries))
+		if lastNew <= snapIdx {
+			resp.Success = true
+			resp.MatchIndex = snapIdx
+			if m.LeaderCommit > r.log.committed {
+				r.commitTo(min(m.LeaderCommit, r.log.lastIndex()))
+			}
+			r.send(resp)
+			return
+		}
+		trim := snapIdx - m.LogIndex
+		entries := m.Entries[trim:]
+		if ci := r.log.findConflict(entries); ci != 0 {
+			truncated := ci <= r.log.lastIndex()
+			offset := ci - entries[0].Index
+			r.log.appendEntries(entries[offset:]...)
+			if truncated {
+				r.recomputeConfState()
+			} else {
+				r.applyConfChangesInSlice(entries[offset:])
+			}
+		}
+		if m.LeaderCommit > r.log.committed {
+			r.commitTo(min(m.LeaderCommit, lastNew))
+		}
+		resp.Success = true
+		resp.MatchIndex = lastNew
+		r.send(resp)
 		return
 	}
 
-	prevTerm, err := r.log.term(m.LogIndex)
-	if errors.Is(err, ErrCompacted) {
-		// Delayed/stale AppendEntries whose PrevLogIndex is already behind our
-		// compacted snapshot. Tell the leader we already have everything up to
-		// our committed watermark so it advances nextIndex.
-		r.send(Message{
-			Type:       MsgAppendEntriesResp,
-			To:         m.From,
-			Term:       r.term,
-			Success:    true,
-			MatchIndex: r.log.committed,
-			ReadReqID:  m.ReadReqID,
-		})
-		return
-	}
-	if err != nil {
-		r.send(Message{
-			Type:          MsgAppendEntriesResp,
-			To:            m.From,
-			Term:          r.term,
-			Success:       false,
-			ConflictTerm:  0,
-			ConflictIndex: lastIdx + 1,
-		})
-		return
-	}
-
-	if prevTerm != m.LogTerm {
-		conflictIdx := r.log.findFirstIndexOfTerm(m.LogIndex, prevTerm)
-		r.send(Message{
-			Type:          MsgAppendEntriesResp,
-			To:            m.From,
-			Term:          r.term,
-			Success:       false,
-			ConflictTerm:  prevTerm,
-			ConflictIndex: conflictIdx,
-			ReadReqID:     m.ReadReqID,
-		})
+	// Case 2: Normal PrevLogIndex check (>= snapIdx).
+	if !r.log.matchTerm(m.LogIndex, m.LogTerm) {
+		lastIdx := r.log.lastIndex()
+		if m.LogIndex > lastIdx {
+			resp.ConflictTerm = 0
+			resp.ConflictIndex = lastIdx + 1
+		} else {
+			cTerm, _ := r.log.term(m.LogIndex)
+			resp.ConflictTerm = cTerm
+			resp.ConflictIndex = r.log.findFirstIndexOfTerm(m.LogIndex, cTerm)
+		}
+		r.send(resp)
 		return
 	}
 
 	if len(m.Entries) > 0 {
 		if ci := r.log.findConflict(m.Entries); ci != 0 {
+			truncated := ci <= r.log.lastIndex()
 			offset := ci - m.Entries[0].Index
 			r.log.appendEntries(m.Entries[offset:]...)
+			if truncated {
+				r.recomputeConfState()
+			} else {
+				r.applyConfChangesInSlice(m.Entries[offset:])
+			}
 		}
 	}
 
 	lastNewIndex := m.LogIndex + uint64(len(m.Entries))
 	if m.LeaderCommit > r.log.committed {
-		newCommit := min(m.LeaderCommit, lastNewIndex)
-		if newCommit > r.log.committed {
-			r.log.committed = newCommit
-		}
+		r.commitTo(min(m.LeaderCommit, lastNewIndex))
 	}
 
-	r.send(Message{
-		Type:       MsgAppendEntriesResp,
-		To:         m.From,
-		Term:       r.term,
-		Success:    true,
-		MatchIndex: lastNewIndex,
-		ReadReqID:  m.ReadReqID,
-	})
+	resp.Success = true
+	resp.MatchIndex = lastNewIndex
+	r.send(resp)
+}
+
+func (r *raftCore) applyConfChangesInSlice(entries []Entry) {
+	for _, e := range entries {
+		if e.Type == EntryConfChange {
+			if cc, err := DecodeConfChange(e.Data); err == nil {
+				r.applyConfChangeLocal(cc, e.Index)
+			}
+		}
+	}
 }
 
 func (r *raftCore) handleAppendEntriesResp(m Message) {
@@ -627,121 +1054,110 @@ func (r *raftCore) handleAppendEntriesResp(m Message) {
 		r.becomeFollower(m.Term, 0)
 		return
 	}
-	if r.role != RoleLeader || m.Term < r.term {
+	if r.role != RoleLeader || m.Term != r.term {
 		return
 	}
-
-	if m.ReadReqID != 0 {
-		r.ackReadIndex(m.From, m.ReadReqID)
+	if !r.isMember(m.From) {
+		return
 	}
 
 	if m.Success {
 		if m.MatchIndex > r.matchIndex[m.From] {
 			r.matchIndex[m.From] = m.MatchIndex
+			r.nextIndex[m.From] = m.MatchIndex + 1
 		}
-		if r.matchIndex[m.From]+1 > r.nextIndex[m.From] {
-			r.nextIndex[m.From] = r.matchIndex[m.From] + 1
+		if m.ReadReqID != 0 {
+			r.ackReadIndex(m.From, m.ReadReqID)
 		}
-		if r.maybeAdvanceCommit() {
-			r.bcastAppend()
+		committed := r.maybeAdvanceCommit()
+		if r.role != RoleLeader {
 			return
 		}
-		if r.nextIndex[m.From] <= r.log.lastIndex() {
+		if committed {
+			r.bcastAppend()
+		} else if r.nextIndex[m.From] <= r.log.lastIndex() {
 			r.sendAppend(m.From)
+		}
+		if r.leadTransferee == m.From && r.matchIndex[m.From] == r.log.lastIndex() {
+			r.sendTimeoutNow(m.From)
 		}
 		return
 	}
 
-	var newNext uint64
+	// Fast conflict backoff (Raft section 5.3).
 	if m.ConflictTerm != 0 {
-		if lastOfTerm := r.log.findLastIndexOfTerm(m.ConflictTerm); lastOfTerm != 0 {
-			newNext = lastOfTerm + 1
+		if lastOfTerm := r.log.findLastIndexOfTerm(m.ConflictTerm); lastOfTerm > 0 {
+			r.nextIndex[m.From] = lastOfTerm + 1
+		} else if m.ConflictIndex > 0 {
+			r.nextIndex[m.From] = m.ConflictIndex
 		} else {
-			newNext = m.ConflictIndex
+			r.nextIndex[m.From] = 1
 		}
-	} else {
-		newNext = m.ConflictIndex
-	}
-
-	if newNext < 1 {
-		newNext = 1
-	}
-	minNext := r.matchIndex[m.From] + 1
-	if newNext < minNext {
-		newNext = minNext
-	}
-
-	if newNext < r.nextIndex[m.From] {
-		r.nextIndex[m.From] = newNext
-		r.sendAppend(m.From)
-	} else if r.nextIndex[m.From] > minNext {
+	} else if m.ConflictIndex > 0 {
+		r.nextIndex[m.From] = m.ConflictIndex
+	} else if r.nextIndex[m.From] > 1 {
 		r.nextIndex[m.From]--
-		r.sendAppend(m.From)
 	}
+
+	if r.nextIndex[m.From] <= r.matchIndex[m.From] {
+		r.nextIndex[m.From] = r.matchIndex[m.From] + 1
+	}
+
+	r.sendAppend(m.From)
 }
 
 func (r *raftCore) handleInstallSnapshot(m Message) {
+	resp := Message{
+		Type: MsgInstallSnapshotResp,
+		To:   m.From,
+		Term: r.term,
+	}
 	if m.Term < r.term {
-		r.send(Message{
-			Type:    MsgInstallSnapshotResp,
-			To:      m.From,
-			Term:    r.term,
-			Success: false,
-		})
+		r.send(resp)
 		return
 	}
-
-	if m.Term > r.term || r.role != RoleFollower {
+	if m.Term > r.term || r.role != RoleFollower || r.lead != m.From {
 		r.becomeFollower(m.Term, m.From)
 	} else {
-		r.lead = m.From
 		r.electionElapsed = 0
 	}
+	resp.Term = r.term
 
 	if m.Snapshot == nil || m.Snapshot.IsEmpty() {
-		r.send(Message{
-			Type:    MsgInstallSnapshotResp,
-			To:      m.From,
-			Term:    r.term,
-			Success: false,
-		})
+		resp.Success = true
+		resp.MatchIndex = r.log.committed
+		r.send(resp)
 		return
 	}
 
-	snap := *m.Snapshot
-	if snap.Metadata.Index <= r.log.committed {
-		// Already committed at or past this snapshot; ignore without regressing.
-		r.send(Message{
-			Type:       MsgInstallSnapshotResp,
-			To:         m.From,
-			Term:       r.term,
-			Success:    true,
-			MatchIndex: r.log.committed,
-		})
+	snap := m.Snapshot.Clone()
+	snapIdx := snap.Metadata.Index
+	snapTerm := snap.Metadata.Term
+
+	if snapIdx <= r.log.committed {
+		resp.Success = true
+		resp.MatchIndex = r.log.committed
+		r.send(resp)
 		return
 	}
 
-	if r.log.matchTerm(snap.Metadata.Index, snap.Metadata.Term) {
-		// Fast-forward commitIndex if we already hold the exact entry.
-		r.log.committed = snap.Metadata.Index
-		r.send(Message{
-			Type:       MsgInstallSnapshotResp,
-			To:         m.From,
-			Term:       r.term,
-			Success:    true,
-			MatchIndex: snap.Metadata.Index,
-		})
+	if r.log.matchTerm(snapIdx, snapTerm) {
+		r.commitTo(snapIdx)
+		resp.Success = true
+		resp.MatchIndex = snapIdx
+		r.send(resp)
 		return
 	}
 
 	r.log.restore(snap)
-	r.send(Message{
-		Type:       MsgInstallSnapshotResp,
-		To:         m.From,
-		Term:       r.term,
-		Success:    true,
-		MatchIndex: snap.Metadata.Index,
-	})
+	if len(snap.Metadata.ConfState.Voters) > 0 || len(snap.Metadata.ConfState.Learners) > 0 {
+		r.baseConf = snap.Metadata.ConfState.Clone()
+		r.recomputeConfState()
+		r.checkSelfRemovedOnCommit()
+	}
+	resp.Success = true
+	resp.MatchIndex = snapIdx
+	r.send(resp)
 }
 
 func (r *raftCore) handleInstallSnapshotResp(m Message) {
@@ -749,36 +1165,31 @@ func (r *raftCore) handleInstallSnapshotResp(m Message) {
 		r.becomeFollower(m.Term, 0)
 		return
 	}
-	if r.role != RoleLeader || m.Term < r.term {
+	if r.role != RoleLeader || m.Term != r.term {
+		return
+	}
+	if !r.isMember(m.From) {
 		return
 	}
 
-	if m.Success {
-		if m.MatchIndex > r.matchIndex[m.From] {
-			r.matchIndex[m.From] = m.MatchIndex
-		}
-		if r.matchIndex[m.From]+1 > r.nextIndex[m.From] {
-			r.nextIndex[m.From] = r.matchIndex[m.From] + 1
-		}
-		if r.maybeAdvanceCommit() {
+	delete(r.inflightSnapshots, m.From)
+	if m.Success && m.MatchIndex > r.matchIndex[m.From] {
+		r.matchIndex[m.From] = m.MatchIndex
+		r.nextIndex[m.From] = m.MatchIndex + 1
+		if r.maybeAdvanceCommit() && r.role == RoleLeader {
 			r.bcastAppend()
-			return
 		}
-		if r.nextIndex[m.From] <= r.log.lastIndex() {
-			r.sendAppend(m.From)
+		if r.role == RoleLeader && r.leadTransferee == m.From && r.matchIndex[m.From] == r.log.lastIndex() {
+			r.sendTimeoutNow(m.From)
 		}
-		return
 	}
-
-	// Retry on next heartbeat if the snapshot was rejected.
-	r.nextIndex[m.From] = r.matchIndex[m.From] + 1
+	if r.role == RoleLeader && r.nextIndex[m.From] <= r.log.lastIndex() {
+		r.sendAppend(m.From)
+	}
 }
 
 func (r *raftCore) bcastAppend() {
-	for _, peer := range r.peers {
-		if peer == r.id {
-			continue
-		}
+	for _, peer := range r.allRemoteMembers() {
 		r.sendAppend(peer)
 	}
 }
@@ -788,32 +1199,30 @@ func (r *raftCore) sendAppend(to NodeID) {
 }
 
 func (r *raftCore) sendAppendWithReadID(to NodeID, readReqID uint64) {
+	if inflightIdx, ok := r.inflightSnapshots[to]; ok && inflightIdx > 0 {
+		return
+	}
+
 	next := r.nextIndex[to]
 	if next < 1 {
 		next = 1
 	}
-	first := r.log.firstIndex()
-	if next < first {
+	firstIdx := r.log.firstIndex()
+	if next < firstIdx {
 		r.sendSnapshot(to)
 		return
 	}
 
 	prevIdx := next - 1
 	prevTerm, err := r.log.term(prevIdx)
-	if errors.Is(err, ErrCompacted) {
-		r.sendSnapshot(to)
-		return
-	}
 	if err != nil {
+		r.sendSnapshot(to)
 		return
 	}
 
-	ents, err := r.log.entriesFrom(next, r.maxEntriesPerMsg)
-	if errors.Is(err, ErrCompacted) {
-		r.sendSnapshot(to)
-		return
-	}
+	entries, err := r.log.entriesFrom(next, r.maxEntPerMsg)
 	if err != nil {
+		r.sendSnapshot(to)
 		return
 	}
 
@@ -823,8 +1232,8 @@ func (r *raftCore) sendAppendWithReadID(to NodeID, readReqID uint64) {
 		Term:         r.term,
 		LogIndex:     prevIdx,
 		LogTerm:      prevTerm,
+		Entries:      entries,
 		LeaderCommit: r.log.committed,
-		Entries:      ents,
 		ReadReqID:    readReqID,
 	})
 }
@@ -834,30 +1243,35 @@ func (r *raftCore) sendSnapshot(to NodeID) {
 	if err != nil || snap.IsEmpty() {
 		return
 	}
-	cp := snap.Clone()
+	snapCopy := snap.Clone()
+	r.inflightSnapshots[to] = snapCopy.Metadata.Index
 	r.send(Message{
 		Type:     MsgInstallSnapshot,
 		To:       to,
 		Term:     r.term,
-		Snapshot: &cp,
+		Snapshot: &snapCopy,
 	})
-	// Advance nextIndex past the snapshot so we do not spam snapshots on every
-	// tick. If the snapshot is dropped, the follower will reject the next
-	// AppendEntries with ConflictIndex < firstIndex, triggering a resend.
-	r.nextIndex[to] = snap.Metadata.Index + 1
 }
 
 func (r *raftCore) maybeAdvanceCommit() bool {
-	matches := make([]uint64, 0, len(r.peers))
-	for _, peer := range r.peers {
-		matches = append(matches, r.matchIndex[peer])
+	if len(r.voters) == 0 {
+		return false
+	}
+	matches := make([]uint64, 0, len(r.voters))
+	for id := range r.voters {
+		if id == r.id {
+			matches = append(matches, r.log.lastIndex())
+		} else {
+			matches = append(matches, r.matchIndex[id])
+		}
 	}
 	slices.Sort(matches)
 	n := matches[len(matches)-r.quorum()]
 	if n > r.log.committed {
-		if t, err := r.log.term(n); err == nil && t == r.term {
-			r.log.committed = n
-			r.flushConfirmedReads()
+		termAtN, err := r.log.term(n)
+		// Raft section 5.4.2: only commit entries from the current term directly.
+		if err == nil && termAtN == r.term {
+			r.commitTo(n)
 			return true
 		}
 	}

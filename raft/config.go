@@ -12,8 +12,15 @@ const defaultMaxEntriesPerMsg = 64
 type Config struct {
 	// ID is this node's unique identifier (must be > 0).
 	ID NodeID
-	// Peers is the full set of node IDs in the cluster, including ID.
+	// Peers is the initial set of voting node IDs in the cluster, including ID
+	// (may be empty when Join is true).
 	Peers []NodeID
+	// Learners optionally lists initial non-voting learner IDs.
+	Learners []NodeID
+	// PeerAddrs optionally records initial peer gRPC addresses persisted in ConfState.
+	PeerAddrs map[NodeID]string
+	// Join starts this node as a non-voting joining node when Storage has no snapshot/log.
+	Join bool
 	// ElectionTick is the base election timeout in ticks. Actual timeouts are
 	// chosen uniformly in [ElectionTick, 2*ElectionTick).
 	ElectionTick int
@@ -37,25 +44,39 @@ func (c *Config) validate() error {
 	if c.ID == 0 {
 		return errors.New("raft: Config.ID must be non-zero")
 	}
-	if len(c.Peers) == 0 {
-		return errors.New("raft: Config.Peers must not be empty")
-	}
-	seen := make(map[NodeID]struct{}, len(c.Peers))
-	foundSelf := false
-	for _, p := range c.Peers {
-		if p == 0 {
-			return errors.New("raft: peer ID must be non-zero")
+	if !c.Join {
+		if len(c.Peers) == 0 {
+			return errors.New("raft: Config.Peers must not be empty")
 		}
-		if _, dup := seen[p]; dup {
-			return fmt.Errorf("raft: duplicate peer ID %d", p)
+		seen := make(map[NodeID]struct{}, len(c.Peers)+len(c.Learners))
+		foundSelf := false
+		for _, p := range c.Peers {
+			if p == 0 {
+				return errors.New("raft: peer ID must be non-zero")
+			}
+			if _, dup := seen[p]; dup {
+				return fmt.Errorf("raft: duplicate peer ID %d", p)
+			}
+			seen[p] = struct{}{}
+			if p == c.ID {
+				foundSelf = true
+			}
 		}
-		seen[p] = struct{}{}
-		if p == c.ID {
-			foundSelf = true
+		for _, l := range c.Learners {
+			if l == 0 {
+				return errors.New("raft: learner ID must be non-zero")
+			}
+			if _, dup := seen[l]; dup {
+				return fmt.Errorf("raft: duplicate member ID %d", l)
+			}
+			seen[l] = struct{}{}
+			if l == c.ID {
+				foundSelf = true
+			}
 		}
-	}
-	if !foundSelf {
-		return fmt.Errorf("raft: Config.ID %d must appear in Config.Peers", c.ID)
+		if !foundSelf {
+			return fmt.Errorf("raft: Config.ID %d must appear in Config.Peers or Config.Learners", c.ID)
+		}
 	}
 	if c.HeartbeatTick <= 0 {
 		return errors.New("raft: Config.HeartbeatTick must be > 0")

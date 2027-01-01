@@ -1,9 +1,9 @@
 package raft
 
 // RawNode is the deterministic, single-threaded Raft API driven by explicit
-// Tick, Step, Propose, Ready, and Advance calls. It spawns no goroutines and
-// reads no wall-clock time, making it directly testable under deterministic
-// simulation.
+// Tick, Step, Propose, ProposeConfChange, TransferLeader, Ready, and Advance calls.
+// It spawns no goroutines and reads no wall-clock time, making it directly testable
+// under deterministic simulation.
 type RawNode struct {
 	raft          *raftCore
 	prevSoftState SoftState
@@ -28,11 +28,30 @@ func (rn *RawNode) ID() NodeID {
 	return rn.raft.id
 }
 
-// Peers returns a copy of the cluster peer list.
+// Peers returns a sorted copy of the current voting member IDs.
 func (rn *RawNode) Peers() []NodeID {
-	out := make([]NodeID, len(rn.raft.peers))
-	copy(out, rn.raft.peers)
-	return out
+	return rn.raft.sortedVoters()
+}
+
+// ConfState returns a canonical copy of the current active membership configuration.
+func (rn *RawNode) ConfState() ConfState {
+	return rn.raft.confState()
+}
+
+// Removed reports whether this node has committed a configuration excluding itself.
+func (rn *RawNode) Removed() bool {
+	return rn.raft.removed
+}
+
+// MatchIndex returns the leader's known matchIndex for the given peer (0 if not leader or unknown).
+func (rn *RawNode) MatchIndex(id NodeID) uint64 {
+	if rn.raft.role != RoleLeader {
+		return 0
+	}
+	if id == rn.raft.id {
+		return rn.raft.log.lastIndex()
+	}
+	return rn.raft.matchIndex[id]
 }
 
 // Tick advances the node's logical clock by one tick.
@@ -56,13 +75,24 @@ func (rn *RawNode) ProposeWithIndex(data []byte) (uint64, uint64, error) {
 	return rn.raft.proposeWithIndex(data)
 }
 
+// ProposeConfChange submits a single-server membership change (Raft dissertation section 4.1).
+func (rn *RawNode) ProposeConfChange(cc ConfChange) (uint64, uint64, error) {
+	return rn.raft.proposeConfChange(cc)
+}
+
+// TransferLeader initiates a Raft section 3.10 leadership transfer to target
+// (or the most caught-up remote voter if target == 0).
+func (rn *RawNode) TransferLeader(target NodeID) error {
+	return rn.raft.transferLeader(target)
+}
+
 // ReadIndex initiates a linearizable ReadIndex confirmation round.
 func (rn *RawNode) ReadIndex(ctx []byte) error {
 	return rn.raft.readIndex(ctx)
 }
 
 // CommittedInCurrentTerm reports whether the leader has committed at least one
-// entry in its current term (prerequisite for linearizable reads).
+// entry in its current term (prerequisite for linearizable reads and config changes).
 func (rn *RawNode) CommittedInCurrentTerm() bool {
 	return rn.raft.committedInCurrentTerm()
 }
@@ -91,7 +121,7 @@ func (rn *RawNode) HasReady() bool {
 	if r.log.hasNextCommittedEntries() {
 		return true
 	}
-	if len(r.msgs) > 0 || len(r.readStates) > 0 {
+	if len(r.msgs) > 0 || len(r.readStates) > 0 || r.removed {
 		return true
 	}
 	return false
@@ -105,6 +135,7 @@ func (rn *RawNode) Ready() Ready {
 	rd := Ready{
 		Entries:          r.log.unstableEntries(),
 		CommittedEntries: r.log.nextCommittedEntries(),
+		Removed:          r.removed,
 	}
 
 	if r.log.pendingSnapshot != nil {

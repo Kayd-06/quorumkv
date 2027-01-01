@@ -18,6 +18,9 @@ func (s *Server) httpHandler() http.Handler {
 	mux.HandleFunc("/readyz", s.handleReadyz)
 	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/v1/status", s.handleHTTPStatus)
+	mux.HandleFunc("/v1/members", s.handleHTTPMembers)
+	mux.HandleFunc("/v1/members/", s.handleHTTPMemberByID)
+	mux.HandleFunc("/v1/leader/transfer", s.handleHTTPLeaderTransfer)
 	mux.HandleFunc("/v1/scan", s.handleHTTPScan)
 	mux.HandleFunc("/v1/cas/", s.handleHTTPCAS)
 	mux.HandleFunc("/v1/kv/", s.handleHTTPKV)
@@ -265,4 +268,130 @@ func (s *Server) handleHTTPScan(w http.ResponseWriter, r *http.Request) {
 		out[i] = jsonItem{Key: it.Key, Value: string(it.Value)}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+}
+
+
+func (s *Server) handleHTTPMembers(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		resp, err := s.ListMembers(r.Context(), &pb.ListMembersRequest{})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case http.MethodPost:
+		var body struct {
+			ID      uint64 `json:"id"`
+			Addr    string `json:"addr"`
+			Learner bool   `json:"learner"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		req := &pb.AddMemberRequest{NodeId: body.ID, Addr: body.Addr, Learner: body.Learner}
+		resp, err := s.AddMember(r.Context(), req)
+		if err == nil && resp.NotLeader && resp.LeaderHint != nil && resp.LeaderHint.LeaderAddr != "" {
+			if fc, ferr := s.getForwardClient(resp.LeaderHint.LeaderAddr); ferr == nil {
+				resp, err = fc.AddMember(r.Context(), req)
+			}
+		}
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if resp.NotLeader {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no leader"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": body.ID, "learner": body.Learner})
+
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleHTTPMemberByID(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/members/")
+	if strings.HasSuffix(rest, "/promote") && r.Method == http.MethodPost {
+		idStr := strings.TrimSuffix(rest, "/promote")
+		id, err := strconv.ParseUint(idStr, 10, 64)
+		if err != nil || id == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid member id"})
+			return
+		}
+		req := &pb.PromoteMemberRequest{NodeId: id}
+		resp, err := s.PromoteMember(r.Context(), req)
+		if err == nil && resp.NotLeader && resp.LeaderHint != nil && resp.LeaderHint.LeaderAddr != "" {
+			if fc, ferr := s.getForwardClient(resp.LeaderHint.LeaderAddr); ferr == nil {
+				resp, err = fc.PromoteMember(r.Context(), req)
+			}
+		}
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if resp.NotLeader {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no leader"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted": id})
+		return
+	}
+
+	if r.Method == http.MethodDelete {
+		id, err := strconv.ParseUint(rest, 10, 64)
+		if err != nil || id == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid member id"})
+			return
+		}
+		req := &pb.RemoveMemberRequest{NodeId: id}
+		resp, err := s.RemoveMember(r.Context(), req)
+		if err == nil && resp.NotLeader && resp.LeaderHint != nil && resp.LeaderHint.LeaderAddr != "" {
+			if fc, ferr := s.getForwardClient(resp.LeaderHint.LeaderAddr); ferr == nil {
+				resp, err = fc.RemoveMember(r.Context(), req)
+			}
+		}
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if resp.NotLeader {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no leader"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": id})
+		return
+	}
+
+	w.WriteHeader(http.StatusMethodNotAllowed)
+}
+
+func (s *Server) handleHTTPLeaderTransfer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		TargetID uint64 `json:"target_id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	req := &pb.TransferLeaderRequest{TargetId: body.TargetID}
+	resp, err := s.TransferLeader(r.Context(), req)
+	if err == nil && resp.NotLeader && resp.LeaderHint != nil && resp.LeaderHint.LeaderAddr != "" {
+		if fc, ferr := s.getForwardClient(resp.LeaderHint.LeaderAddr); ferr == nil {
+			resp, err = fc.TransferLeader(r.Context(), req)
+		}
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if resp.NotLeader {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no leader"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "target_id": body.TargetID})
 }

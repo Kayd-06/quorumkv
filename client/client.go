@@ -105,7 +105,32 @@ func (c *Client) setLeader(addr string) {
 	}
 	c.mu.Lock()
 	c.leader = addr
+	found := false
+	for _, a := range c.addrs {
+		if a == addr {
+			found = true
+			break
+		}
+	}
+	if !found {
+		c.addrs = append(c.addrs, addr)
+	}
 	c.mu.Unlock()
+}
+
+// AddEndpoint registers an additional gRPC endpoint address for failover discovery.
+func (c *Client) AddEndpoint(addr string) {
+	if addr == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, a := range c.addrs {
+		if a == addr {
+			return
+		}
+	}
+	c.addrs = append(c.addrs, addr)
 }
 
 func (c *Client) rotateAddr(failed string) string {
@@ -378,4 +403,180 @@ func (c *Client) Status(ctx context.Context, targetAddr string) (*pb.StatusRespo
 		lastErr = err
 	}
 	return nil, fmt.Errorf("client: status failed: %w", lastErr)
+}
+
+
+// AddMember adds a node to the cluster. When learner is true, it is added as a
+// non-voting learner only; when false, the leader adds it as a learner, waits
+// for it to catch up, and automatically promotes it to a voting member.
+func (c *Client) AddMember(ctx context.Context, nodeID uint64, peerAddr string, learner bool) error {
+	addr := c.pickAddr()
+	for attempt := 0; ; attempt++ {
+		cl, err := c.getClient(addr)
+		if err != nil {
+			return err
+		}
+		resp, err := cl.AddMember(ctx, &pb.AddMemberRequest{
+			NodeId:  nodeID,
+			Addr:    peerAddr,
+			Learner: learner,
+		})
+		if err == nil && !resp.NotLeader {
+			c.setLeader(addr)
+			c.AddEndpoint(peerAddr)
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil && resp.LeaderHint != nil && resp.LeaderHint.LeaderAddr != "" && resp.LeaderHint.LeaderAddr != addr {
+			addr = resp.LeaderHint.LeaderAddr
+			c.setLeader(addr)
+			continue
+		}
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			// Rotate on transport errors, otherwise propagate application errors after checking leadership.
+		}
+		addr = c.rotateAddr(addr)
+		if err := sleepBackoff(ctx, attempt); err != nil {
+			return err
+		}
+	}
+}
+
+// PromoteMember promotes an existing non-voting learner to a voting member.
+func (c *Client) PromoteMember(ctx context.Context, nodeID uint64) error {
+	addr := c.pickAddr()
+	for attempt := 0; ; attempt++ {
+		cl, err := c.getClient(addr)
+		if err != nil {
+			return err
+		}
+		rpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		resp, err := cl.PromoteMember(rpcCtx, &pb.PromoteMemberRequest{NodeId: nodeID})
+		cancel()
+		if err == nil && !resp.NotLeader {
+			c.setLeader(addr)
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil && resp.LeaderHint != nil && resp.LeaderHint.LeaderAddr != "" && resp.LeaderHint.LeaderAddr != addr {
+			addr = resp.LeaderHint.LeaderAddr
+			c.setLeader(addr)
+			continue
+		}
+		addr = c.rotateAddr(addr)
+		if err := sleepBackoff(ctx, attempt); err != nil {
+			return err
+		}
+	}
+}
+
+// RemoveMember removes a voter or learner from the cluster (including the current leader).
+func (c *Client) RemoveMember(ctx context.Context, nodeID uint64) error {
+	addr := c.pickAddr()
+	var lastErr error
+	for attempt := 0; ; attempt++ {
+		cl, err := c.getClient(addr)
+		if err != nil {
+			return err
+		}
+		rpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		resp, err := cl.RemoveMember(rpcCtx, &pb.RemoveMemberRequest{NodeId: nodeID})
+		cancel()
+		if err == nil && !resp.NotLeader {
+			c.setLeader(addr)
+			return nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return fmt.Errorf("%w (last rpc err: %v)", ctx.Err(), lastErr)
+			}
+			return ctx.Err()
+		}
+		if err == nil && resp.LeaderHint != nil && resp.LeaderHint.LeaderAddr != "" && resp.LeaderHint.LeaderAddr != addr {
+			addr = resp.LeaderHint.LeaderAddr
+			c.setLeader(addr)
+			continue
+		}
+		addr = c.rotateAddr(addr)
+		if err := sleepBackoff(ctx, attempt); err != nil {
+			if lastErr != nil {
+				return fmt.Errorf("%w (last rpc err: %v)", err, lastErr)
+			}
+			return err
+		}
+	}
+}
+
+// ListMembers returns the cluster's current voters and learners.
+func (c *Client) ListMembers(ctx context.Context) (*pb.ListMembersResponse, error) {
+	c.mu.RLock()
+	addrs := make([]string, len(c.addrs))
+	copy(addrs, c.addrs)
+	leader := c.leader
+	c.mu.RUnlock()
+
+	order := make([]string, 0, len(addrs)+1)
+	if leader != "" {
+		order = append(order, leader)
+	}
+	order = append(order, addrs...)
+
+	var lastErr error
+	for _, addr := range order {
+		cl, err := c.getClient(addr)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		rpcCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		resp, err := cl.ListMembers(rpcCtx, &pb.ListMembersRequest{})
+		cancel()
+		if err == nil {
+			for _, m := range resp.Members {
+				if m.Addr != "" {
+					c.AddEndpoint(m.Addr)
+				}
+			}
+			return resp, nil
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("client: list members failed: %w", lastErr)
+}
+
+// TransferLeader initiates a graceful Raft TimeoutNow leadership transfer to
+// targetID (0 instructs the leader to pick the most caught-up remote voter).
+func (c *Client) TransferLeader(ctx context.Context, targetID uint64) error {
+	addr := c.pickAddr()
+	for attempt := 0; ; attempt++ {
+		cl, err := c.getClient(addr)
+		if err != nil {
+			return err
+		}
+		rpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		resp, err := cl.TransferLeader(rpcCtx, &pb.TransferLeaderRequest{TargetId: targetID})
+		cancel()
+		if err == nil && !resp.NotLeader {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil && resp.LeaderHint != nil && resp.LeaderHint.LeaderAddr != "" && resp.LeaderHint.LeaderAddr != addr {
+			addr = resp.LeaderHint.LeaderAddr
+			c.setLeader(addr)
+			continue
+		}
+		addr = c.rotateAddr(addr)
+		if err := sleepBackoff(ctx, attempt); err != nil {
+			return err
+		}
+	}
 }
