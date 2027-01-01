@@ -92,7 +92,7 @@ jobs:
       - name: Run bounded multi-process Jepsen chaos suite
         env:
           JEPSEN_DURATION_SEC: "30"
-          JEPSEN_ARTIFACTS_DIR: "jepsen/artifacts"
+          JEPSEN_ARTIFACTS_DIR: "${{ github.workspace }}/jepsen/artifacts"
         run: go test -v -timeout 10m ./jepsen/...
 
       - name: Upload Porcupine visualizations
