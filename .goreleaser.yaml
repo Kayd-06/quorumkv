@@ -1,0 +1,84 @@
+version: 2
+
+project_name: quorumkv
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: quorumkv
+    main: ./cmd/quorumkv
+    binary: quorumkv
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/Kayd-06/quorumkv/version.Version={{.Version}}
+
+  - id: qkvctl
+    main: ./cmd/qkvctl
+    binary: qkvctl
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/Kayd-06/quorumkv/version.Version={{.Version}}
+
+archives:
+  - id: default
+    builds:
+      - quorumkv
+      - qkvctl
+    format: tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+sboms:
+  - id: archive-sbom
+    artifacts: archive
+    documents:
+      - "{{ .ArtifactName }}.spdx.json"
+
+signs:
+  - cmd: cosign
+    signature: "${artifact}.sig"
+    certificate: "${artifact}.pem"
+    args:
+      - sign-blob
+      - "--output-signature=${signature}"
+      - "--output-certificate=${certificate}"
+      - "--yes"
+      - "${artifact}"
+    artifacts: checksum
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^ci:"
+
+release:
+  github:
+    owner: Kayd-06
+    name: quorumkv
+  draft: false
+  prerelease: auto

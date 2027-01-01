@@ -1,5 +1,7 @@
 # quorumkv
 
+Documentation: https://kayd-06.github.io/quorumkv/
+
 A distributed key-value store built on a from-scratch Go implementation of the Raft consensus protocol (Ongaro & Ousterhout, 2014), backed by a segmented CRC32C write-ahead log, atomic snapshots, gRPC + HTTP/JSON APIs, and a deterministic fault-injecting simulator.
 
 No third-party consensus libraries (such as `etcd/raft` or `hashicorp/raft`) are used for the Raft core.
@@ -284,8 +286,8 @@ Full tables and raw CSVs are checked in under `bench/results.md`, `bench/results
 - **PR #2 (merged)**: Segmented CRC32C write-ahead log (`wal/`), atomic snapshots, `InstallSnapshot` RPC, log compaction, WAL fuzzing, and extended simulator.
 - **PR #3 (merged)**: Key-value state machine, exactly-once client sessions, `ReadIndex` + leader-lease + stale reads, gRPC/HTTP API, Go client, `quorumkv`/`qkvctl` binaries, Docker Compose, multi-process integration tests, and benchmarks.
 - **PR #4 (merged)**: Live single-server membership changes (Raft §4.1), learners & auto-promotion, graceful removal, `TimeoutNow` leadership transfer, `--join`, `qkvctl member`/`leader` CLI, 1,200-seed membership simulation, and multi-process 3->5->4->3 integration tests.
-- **PR #5 (current)**: Linearizability verification with Porcupine under real multi-process fault injection (Jepsen-style), leader proposal/ReadIndex batching, and 3-/5-node benchmarks.
-- **PR #6**: Interactive cluster visualizer dashboard, documentation site, and signed release.
+- **PR #5 (merged)**: Linearizability verification with Porcupine under real multi-process fault injection (Jepsen-style), leader proposal/ReadIndex batching, and 3-/5-node benchmarks.
+- **PR #6 (current)**: Embedded 3D cluster visualizer (`--ui-addr`, `cmd/qkvdemo`), mdBook documentation site on GitHub Pages, v0.1.0 signed release pipeline (GoReleaser + GHCR + SBOM + Cosign + provenance), and repository governance.
 
 ## License
 

@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QUORUMKV // RAFT TELEMETRY CONSOLE</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="led" id="sse-led" title="SSE stream status"></span>
+      <span class="brand-name">QUORUMKV</span>
+      <span class="brand-sep">//</span>
+      <span class="brand-sub">RAFT TELEMETRY CONSOLE</span>
+    </div>
+
+    <div class="term-drum" aria-label="Current Raft Term">
+      <span class="drum-label">TERM</span>
+      <span class="drum-digits" id="term-digits">
+        <span class="digit">0</span><span class="digit">0</span><span class="digit">0</span>
+      </span>
+    </div>
+
+    <div class="telemetry-strip">
+      <div class="metric"><span class="m-k">LEADER</span><span class="m-v accent" id="m-leader">—</span></div>
+      <div class="metric"><span class="m-k">COMMIT</span><span class="m-v" id="m-commit">0</span></div>
+      <div class="metric"><span class="m-k">APPLIED</span><span class="m-v" id="m-applied">0</span></div>
+      <div class="metric"><span class="m-k">THROUGHPUT</span><span class="m-v" id="m-tput">0.0 ops/s</span></div>
+      <div class="metric"><span class="m-k">QUORUM</span><span class="m-v ok" id="m-quorum">0/0</span></div>
+    </div>
+
+    <div class="top-actions">
+      <button class="btn-ghost" id="btn-reduced-motion" title="Toggle reduced motion">MOTION: ON</button>
+      <button class="btn-ghost" id="btn-reset-cam" title="Reset 3D camera">RESET VIEW</button>
+      <span class="fault-badge" id="fault-badge">READ-ONLY</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="viewport-pane">
+      <div class="viewport-hud-tl">
+        <div class="hud-tag">ORBITAL RING // NODES &amp; RPC TELEMETRY</div>
+        <div class="hud-hint">DRAG TO ORBIT · SCROLL TO ZOOM · CLICK TOWER TO INSPECT · CLICK LINK TO PARTITION</div>
+      </div>
+
+      <div class="legend-hud">
+        <span class="leg"><i class="dot amber"></i>AppendEntries</span>
+        <span class="leg"><i class="dot cyan"></i>RequestVote</span>
+        <span class="leg"><i class="dot emerald"></i>InstallSnapshot</span>
+        <span class="leg"><i class="dot crimson"></i>Link Cut</span>
+      </div>
+
+      <div id="scene-host" class="scene-host"></div>
+      <svg id="fallback-svg" class="fallback-svg hidden" viewBox="-260 -210 520 420" aria-label="2D Cluster Topology Fallback"></svg>
+
+      <div class="toast hidden" id="toast"></div>
+    </section>
+
+    <aside class="control-rail">
+      <div class="panel">
+        <div class="panel-head">
+          <span>01 // NODE INSPECTOR</span>
+          <div class="node-pills" id="node-pills"></div>
+        </div>
+        <div class="inspector-grid" id="inspector-grid">
+          <div><span class="k">NODE</span><span class="v" id="ins-id">—</span></div>
+          <div><span class="k">ROLE</span><span class="v" id="ins-role">—</span></div>
+          <div><span class="k">TERM</span><span class="v" id="ins-term">—</span></div>
+          <div><span class="k">COMMIT / LAST</span><span class="v" id="ins-idx">—</span></div>
+        </div>
+        <div class="btn-row">
+          <button class="btn danger fault-only" id="btn-kill">SIGKILL</button>
+          <button class="btn ok fault-only" id="btn-restart">RESTART</button>
+          <button class="btn amber fault-only" id="btn-transfer">TRANSFER LEADER</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <span>02 // LINK PARTITION MATRIX</span>
+          <button class="btn-mini fault-only" id="btn-heal-all">HEAL ALL</button>
+        </div>
+        <div id="link-matrix" class="link-matrix"></div>
+        <div class="btn-row">
+          <button class="btn fault-only" id="btn-maj-split">SPLIT [1,2,3]|[4,5]</button>
+          <button class="btn fault-only" id="btn-isolate-leader">ISOLATE LEADER</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <span>03 // LIVE KV &amp; MEMBERSHIP</span>
+          <span class="sub-tag" id="kv-count">0 KEYS</span>
+        </div>
+        <form id="kv-form" class="kv-form">
+          <input type="text" id="kv-key" placeholder="key (e.g. alpha)" autocomplete="off" required />
+          <input type="text" id="kv-val" placeholder="value" autocomplete="off" required />
+          <button type="submit" class="btn amber">PUT</button>
+        </form>
+        <div class="kv-table-wrap">
+          <table class="kv-table">
+            <thead><tr><th>KEY</th><th>VALUE</th><th></th></tr></thead>
+            <tbody id="kv-tbody"></tbody>
+          </table>
+        </div>
+        <div class="btn-row" style="margin-top:8px">
+          <button class="btn fault-only" id="btn-add-6">+ ADD NODE 6</button>
+          <button class="btn danger fault-only" id="btn-rem-6">- REMOVE NODE 6</button>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <section class="bottom-deck">
+    <div class="deck-panel log-panel">
+      <div class="panel-head">
+        <span>04 // PER-NODE REPLICATED LOG (SOLID = COMMITTED · HATCHED = UNCOMMITTED)</span>
+        <span class="sub-tag" id="log-summary">LAST 24 ENTRIES</span>
+      </div>
+      <div id="log-rows" class="log-rows"></div>
+    </div>
+
+    <div class="deck-panel timeline-panel">
+      <div class="panel-head">
+        <span>05 // LIVE RAFT EVENT STREAM</span>
+        <div class="filter-bar" id="filter-bar">
+          <button class="fbtn active" data-filter="all">ALL</button>
+          <button class="fbtn" data-filter="append">APPEND</button>
+          <button class="fbtn" data-filter="vote">VOTE</button>
+          <button class="fbtn" data-filter="snap">SNAP</button>
+          <button class="fbtn" data-filter="fault">FAULT</button>
+        </div>
+      </div>
+      <div id="timeline-list" class="timeline-list"></div>
+    </div>
+  </section>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

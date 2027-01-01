@@ -1,0 +1,11 @@
+[book]
+title = "quorumkv Documentation"
+authors = ["Kunal Dadlani"]
+language = "en"
+src = "src"
+
+[output.html]
+default-theme = "ayu"
+preferred-dark-theme = "ayu"
+git-repository-url = "https://github.com/Kayd-06/quorumkv"
+edit-url-template = "https://github.com/Kayd-06/quorumkv/edit/main/docs/{path}"

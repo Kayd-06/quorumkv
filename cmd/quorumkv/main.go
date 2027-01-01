@@ -11,8 +11,12 @@ import (
 	"syscall"
 	"time"
 
+	"net/http"
+
 	"github.com/Kayd-06/quorumkv/raft"
 	"github.com/Kayd-06/quorumkv/server"
+	"github.com/Kayd-06/quorumkv/ui"
+	"github.com/Kayd-06/quorumkv/version"
 )
 
 func parsePeers(raw string) (map[raft.NodeID]string, error) {
@@ -60,7 +64,15 @@ func main() {
 	catchUpThreshold := flag.Uint64("catchup-threshold", 10, "max log lag before auto-promoting a learner")
 	leaseRead := flag.Bool("lease-read", false, "enable leader-lease linearizable reads (assumes bounded clock drift < election_timeout/2)")
 	syncWAL := flag.Bool("sync", true, "fsync WAL writes to disk")
+	uiAddr := flag.String("ui-addr", "", "optional embedded 3D cluster visualizer address (e.g. 127.0.0.1:8090)")
+	demoFaults := flag.Bool("demo-faults", false, "enable interactive fault-injection API in the embedded UI (unsafe for production)")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version.Version)
+		return
+	}
 
 	joinAddrs := parseAddrs(*joinRaw)
 	var peers map[raft.NodeID]string
@@ -93,6 +105,18 @@ func main() {
 		log.Fatalf("quorumkv: start failed: %v", err)
 	}
 
+	var uiSrv *http.Server
+	if *uiAddr != "" {
+		backend := ui.NewSingleNodeBackend(srv, *demoFaults)
+		uiSrv = &http.Server{Addr: *uiAddr, Handler: ui.NewHandler(backend)}
+		go func() {
+			log.Printf("quorumkv embedded UI listening on http://%s (demo_faults=%v)", *uiAddr, *demoFaults)
+			if err := uiSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Printf("quorumkv UI server error: %v", err)
+			}
+		}()
+	}
+
 	log.Printf("quorumkv node %d listening (grpc=%s http=%s data=%s join=%v lease_read=%v sync=%v)",
 		*id, srv.GRPCAddr(), srv.HTTPAddr(), *dataDir, len(joinAddrs) > 0, *leaseRead, *syncWAL)
 
@@ -101,6 +125,9 @@ func main() {
 	select {
 	case sig := <-sigCh:
 		log.Printf("quorumkv node %d shutting down on signal %v", *id, sig)
+		if uiSrv != nil {
+			_ = uiSrv.Close()
+		}
 		srv.Stop()
 	case <-srv.Done():
 		log.Printf("quorumkv node %d exited cleanly (removed from cluster)", *id)

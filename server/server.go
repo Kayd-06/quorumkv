@@ -165,6 +165,9 @@ type Server struct {
 	reqNotLeader   atomic.Int64
 	cachedStatusMu sync.RWMutex
 	cachedStatus   raft.Status
+	events         *eventBroker
+	logCacheMu     sync.Mutex
+	logCache       []LogEntryView
 
 	fwdMu      sync.Mutex
 	fwdClients map[string]pb.KVClient
@@ -341,6 +344,7 @@ func Start(cfg Config) (*Server, error) {
 		proposeWaiters: make(map[uint64]*proposeWaiter),
 		readWaiters:    make(map[uint64]*pendingReadWaiter),
 		peerAckTimes:   make(map[raft.NodeID]time.Time),
+		events:         newEventBroker(),
 		peers:          peers,
 		fwdClients:     make(map[string]pb.KVClient),
 	}
@@ -690,6 +694,7 @@ func (s *Server) processReady() {
 	}
 
 	if len(rd.Messages) > 0 {
+		s.emitMessages(rd.Messages)
 		s.transport.Send(rd.Messages)
 	}
 
@@ -735,8 +740,22 @@ func (s *Server) processReady() {
 
 	st := s.rn.Status()
 	s.cachedStatusMu.Lock()
+	prev := s.cachedStatus
 	s.cachedStatus = st
 	s.cachedStatusMu.Unlock()
+	s.recordLogCache(rd.Entries, st.CommitIndex)
+	if s.events != nil && (st.Role != prev.Role || st.Term != prev.Term || st.Lead != prev.Lead) {
+		s.events.publish(RaftEvent{
+			TimeMs:       time.Now().UnixMilli(),
+			Kind:         "role_change",
+			From:         uint64(s.cfg.ID),
+			Term:         st.Term,
+			CommitIndex:  st.CommitIndex,
+			AppliedIndex: s.applied,
+			Role:         st.Role.String(),
+			LeaderID:     uint64(st.Lead),
+		})
+	}
 	s.syncPeersFromConfState(st.ConfState, st.CommitIndex >= st.LastIndex && len(rd.Messages) == 0)
 
 	if st.Removed {
