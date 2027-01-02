@@ -33,10 +33,10 @@ func mapRPCError(err error) error {
 	}
 	msg := st.Message()
 	if strings.Contains(msg, "compacted") {
-		return fmt.Errorf("%w: %s", ErrCompacted, msg)
+		return fmt.Errorf("%w%s", ErrCompacted, strings.TrimPrefix(msg, ErrCompacted.Error()))
 	}
 	if strings.Contains(msg, "future") {
-		return fmt.Errorf("%w: %s", ErrFutureRevision, msg)
+		return fmt.Errorf("%w%s", ErrFutureRevision, strings.TrimPrefix(msg, ErrFutureRevision.Error()))
 	}
 	return err
 }
