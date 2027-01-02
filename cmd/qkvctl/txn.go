@@ -109,7 +109,7 @@ func parseTxn(r io.Reader) ([]client.Cmp, []client.Op, []client.Op, error) {
 				elseOps = append(elseOps, op)
 			}
 		default:
-			return nil, nil, nil, fmt.Errorf("line %d: expected compares:, success requests:, or failure requests:", lineNo)
+			return nil, nil, nil, fmt.Errorf("line %d: expected a compares, success requests, or failure requests header", lineNo)
 		}
 	}
 	if err := sc.Err(); err != nil {
