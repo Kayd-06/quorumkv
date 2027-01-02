@@ -19,7 +19,7 @@ No third-party consensus libraries (such as `etcd/raft` or `hashicorp/raft`) are
 
 - **`kv/` — Deterministic MVCC KV state machine & exactly-once sessions**
   - Operations: `Put`, `Get`, `Delete`, `CompareAndSwap` (CAS), lexicographical range/prefix `Scan`, historical reads (`GetAt`, `ScanAt`), and deterministic MVCC compaction (`Compact` / `OpCompact`).
-  - **MVCC revisioned keyspace**: monotonic global revision counter with per-key version histories (`CreateRev`, `ModRev`, `Version`, tombstones) and versioned `QKV2` snapshots (backward-compatible with `QKV1`).
+  - **MVCC revisioned keyspace & atomic transactions**: monotonic global revision counter with per-key version histories (`CreateRev`, `ModRev`, `Version`, tombstones), flat etcd-style `Txn(Compare[], Then[], Else[])` (`OpTxn`) with single-revision atomicity, snapshot-isolated read-only transactions (`ReadTxn`, `BeginRead`), and versioned `QKV3` snapshots (backward-compatible with `QKV2` and `QKV1`).
   - **Exactly-once writes**: every mutating RPC carries `(client_id, seq_num)`. The state machine maintains a per-client deduplication table (`lastSeq` + cached `Result`) replicated through the Raft log and persisted inside KV snapshots, so retried writes after a network timeout or leader failover apply at most once.
   - **Out-of-order / duplicate sequence handling**: `seq_num == lastSeq` returns the cached result without re-applying; `seq_num < lastSeq` returns `ErrStaleSeq`.
   - **Key TTL / leases**: intentionally omitted in PR #3 to avoid wall-clock determinism hazards and scope bloat; may be added via replicated logical deadlines in a future PR.

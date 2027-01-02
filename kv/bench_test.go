@@ -111,3 +111,54 @@ func BenchmarkStoreMemory10kKeys(b *testing.B) {
 		runtime.KeepAlive(s)
 	}
 }
+
+func BenchmarkStoreTxnOps(b *testing.B) {
+	val := []byte("benchmark-value-payload-0123456789")
+	for _, nOps := range []int{1, 2, 4, 8, 16, 32} {
+		b.Run(fmt.Sprintf("ops=%d", nOps), func(b *testing.B) {
+			s := NewStore()
+			keys := make([]string, nOps)
+			ops := make([]TxnOp, nOps)
+			for i := range nOps {
+				keys[i] = fmt.Sprintf("txn-key-%03d", i)
+				s.Apply(Command{Op: OpPut, Key: keys[i], Value: val})
+				ops[i] = TxnOp{Type: TxnOpPut, Key: keys[i], Value: val}
+			}
+			txn := &Txn{
+				Compare: []Compare{{Key: keys[0], Target: CompareValue, Op: CompareEqual, BytesValue: val}},
+				Then:    ops,
+			}
+			cmd := Command{Op: OpTxn, Txn: txn}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				s.Apply(cmd)
+				if i > 0 && i&1023 == 0 {
+					_ = s.Compact(s.Revision())
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkStoreReadTxnOps(b *testing.B) {
+	val := []byte("benchmark-value-payload-0123456789")
+	for _, nOps := range []int{1, 4, 16, 32} {
+		b.Run(fmt.Sprintf("ops=%d", nOps), func(b *testing.B) {
+			s := NewStore()
+			ops := make([]TxnOp, nOps)
+			for i := range nOps {
+				k := fmt.Sprintf("rtxn-key-%03d", i)
+				s.Apply(Command{Op: OpPut, Key: k, Value: val})
+				ops[i] = TxnOp{Type: TxnOpGet, Key: k}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := s.ReadTxn(0, ops); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
