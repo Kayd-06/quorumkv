@@ -1,6 +1,6 @@
 # Verification
 
-quorumkv is verified at two complementary levels: deterministic in-memory simulation (`sim/`) and real multi-process Jepsen-style fault injection (`jepsen/`) checked with [Porcupine](https://github.com/anishathalye/porcupine).
+quorumkv is verified at three complementary levels: formal TLA+ model checking ([`spec/`](tla-spec.md)) with TLC, deterministic in-memory simulation (`sim/`), and real multi-process Jepsen-style fault injection (`jepsen/`) checked with [Porcupine](https://github.com/anishathalye/porcupine).
 
 ## 1. Deterministic Fault-Injecting Simulation (`sim/`)
 
