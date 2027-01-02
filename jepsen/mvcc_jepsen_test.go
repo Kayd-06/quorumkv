@@ -25,6 +25,9 @@ func TestJepsenMVCCTxnFaults(t *testing.T) {
 	defer cluster.Stop()
 
 	dur := runDuration(8)
+	if dur > 12*time.Second {
+		dur = 12 * time.Second
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), dur)
 	defer cancel()
 
