@@ -981,25 +981,36 @@ func (s *Server) Put(ctx context.Context, req *pb.PutRequest) (*pb.PutResponse, 
 	if err != nil {
 		return nil, err
 	}
-	return &pb.PutResponse{Duplicate: res.Duplicate}, nil
+	return &pb.PutResponse{Duplicate: res.Duplicate, Revision: res.Revision}, nil
 }
 
 func (s *Server) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, error) {
 	s.reqGetTotal.Add(1)
 	if req.Stale {
 		s.reqStaleRead.Add(1)
-		val, ok := s.kvStore.Get(req.Key)
-		return &pb.GetResponse{Found: ok, Value: val}, nil
-	}
-	if err := s.waitLinearizableRead(ctx); err != nil {
+	} else if err := s.waitLinearizableRead(ctx); err != nil {
 		if isRetryableLeaderErr(err) {
 			s.reqNotLeader.Add(1)
 			return &pb.GetResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
 		}
 		return nil, err
 	}
-	val, ok := s.kvStore.Get(req.Key)
-	return &pb.GetResponse{Found: ok, Value: val}, nil
+	kvv, ok, err := s.kvStore.GetAt(req.Key, req.Revision)
+	if err != nil {
+		return nil, mvccStatusError(err)
+	}
+	readRev := req.Revision
+	if readRev == 0 {
+		readRev = s.kvStore.Revision()
+	}
+	return &pb.GetResponse{
+		Found:          ok,
+		Value:          kvv.Value,
+		Revision:       readRev,
+		CreateRevision: kvv.CreateRev,
+		ModRevision:    kvv.ModRev,
+		Version:        kvv.Version,
+	}, nil
 }
 
 func (s *Server) Delete(ctx context.Context, req *pb.DeleteRequest) (*pb.DeleteResponse, error) {
@@ -1017,7 +1028,7 @@ func (s *Server) Delete(ctx context.Context, req *pb.DeleteRequest) (*pb.DeleteR
 	if err != nil {
 		return nil, err
 	}
-	return &pb.DeleteResponse{Deleted: res.Deleted, Duplicate: res.Duplicate}, nil
+	return &pb.DeleteResponse{Deleted: res.Deleted, Duplicate: res.Duplicate, Revision: res.Revision}, nil
 }
 
 func (s *Server) CompareAndSwap(ctx context.Context, req *pb.CASRequest) (*pb.CASResponse, error) {
@@ -1043,6 +1054,7 @@ func (s *Server) CompareAndSwap(ctx context.Context, req *pb.CASRequest) (*pb.CA
 		CurrentExists: res.CurrentExists,
 		CurrentValue:  res.CurrentValue,
 		Duplicate:     res.Duplicate,
+		Revision:      res.Revision,
 	}, nil
 }
 
@@ -1059,12 +1071,11 @@ func (s *Server) Scan(ctx context.Context, req *pb.ScanRequest) (*pb.ScanRespons
 			return nil, err
 		}
 	}
-	items := s.kvStore.Scan(req.Prefix, req.StartKey, req.EndKey, int(req.Limit))
-	pbItems := make([]*pb.KeyValue, len(items))
-	for i, it := range items {
-		pbItems[i] = &pb.KeyValue{Key: it.Key, Value: it.Value}
+	items, readRev, err := s.kvStore.ScanAt(req.Prefix, req.StartKey, req.EndKey, int(req.Limit), req.Revision)
+	if err != nil {
+		return nil, mvccStatusError(err)
 	}
-	return &pb.ScanResponse{Items: pbItems}, nil
+	return &pb.ScanResponse{Items: itemsToProto(items), Revision: readRev}, nil
 }
 
 func (s *Server) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.StatusResponse, error) {
