@@ -191,7 +191,12 @@ func runWorkload(clusterSize int, workload string, conc, opsPerWorker int, lease
 func main() {
 	csvOut := flag.String("csv", "", "optional path to write CSV results")
 	syncWAL := flag.Bool("sync", true, "enable WAL fsync")
+	mvcc := flag.Bool("mvcc", false, "run MVCC transaction, historical-read, and compaction benchmarks")
 	flag.Parse()
+	if *mvcc {
+		runMVCCMain(*csvOut, *syncWAL)
+		return
+	}
 
 	fmt.Printf("quorumkv benchmark harness (%s/%s, %d CPUs, %s, fsync=%v)\n",
 		runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.Version(), *syncWAL)
