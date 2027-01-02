@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,7 +14,9 @@ import (
 	"github.com/Kayd-06/quorumkv/kv"
 	pb "github.com/Kayd-06/quorumkv/proto"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // Client is a concurrency-safe Go client for quorumkv with automatic leader
@@ -80,7 +83,13 @@ func (c *Client) getClient(addr string) (pb.KVClient, error) {
 	if cl, ok := c.clients[addr]; ok {
 		return cl, nil
 	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallSendMsgSize(64*1024*1024),
+			grpc.MaxCallRecvMsgSize(64*1024*1024),
+		),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -146,11 +155,19 @@ func (c *Client) rotateAddr(failed string) string {
 	return next
 }
 
+func isOverloadedErr(err error) bool {
+	st, ok := status.FromError(err)
+	return ok && st.Code() == codes.ResourceExhausted
+}
+
+// sleepBackoff waits for a jittered exponential backoff duration in
+// [0.5*base, base) where base = min(20ms * 2^attempt, 500ms).
 func sleepBackoff(ctx context.Context, attempt int) error {
-	d := 20 * time.Millisecond * (1 << min(attempt, 5))
-	if d > 500*time.Millisecond {
-		d = 500 * time.Millisecond
+	base := 20 * time.Millisecond * (1 << min(attempt, 5))
+	if base > 500*time.Millisecond {
+		base = 500 * time.Millisecond
 	}
+	d := time.Duration(float64(base) * (0.5 + 0.5*mathrand.Float64()))
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
@@ -178,9 +195,18 @@ func (c *Client) Put(ctx context.Context, key string, value []byte) error {
 			SeqNum:   seq,
 		})
 		cancel()
+		if err != nil && isTerminalRPCError(err) {
+			return mapRPCError(err)
+		}
 		if err == nil && !resp.NotLeader {
 			c.setLeader(addr)
 			return nil
+		}
+		if isOverloadedErr(err) {
+			if berr := sleepBackoff(ctx, attempt); berr != nil {
+				return err
+			}
+			continue
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -202,6 +228,14 @@ type GetOption func(*readOpts)
 
 type readOpts struct {
 	stale bool
+	rev   uint64
+}
+
+// WithRevision reads the keyspace as of MVCC revision rev (0 = latest).
+// A revision below the compaction floor fails with an error matching
+// ErrCompacted; a revision above the current revision fails with ErrFutureRevision.
+func WithRevision(rev uint64) GetOption {
+	return func(o *readOpts) { o.rev = rev }
 }
 
 // WithStale opts into a serializable/stale read served directly from any node's
@@ -223,8 +257,11 @@ func (c *Client) Get(ctx context.Context, key string, opts ...GetOption) ([]byte
 			return nil, false, err
 		}
 		rpcCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		resp, err := cl.Get(rpcCtx, &pb.GetRequest{Key: key, Stale: ro.stale})
+		resp, err := cl.Get(rpcCtx, &pb.GetRequest{Key: key, Stale: ro.stale, Revision: ro.rev})
 		cancel()
+		if err != nil && isTerminalRPCError(err) {
+			return nil, false, mapRPCError(err)
+		}
 		if err == nil && !resp.NotLeader {
 			if !ro.stale {
 				c.setLeader(addr)
@@ -262,9 +299,18 @@ func (c *Client) Delete(ctx context.Context, key string) (bool, error) {
 			SeqNum:   seq,
 		})
 		cancel()
+		if err != nil && isTerminalRPCError(err) {
+			return false, mapRPCError(err)
+		}
 		if err == nil && !resp.NotLeader {
 			c.setLeader(addr)
 			return resp.Deleted, nil
+		}
+		if isOverloadedErr(err) {
+			if berr := sleepBackoff(ctx, attempt); berr != nil {
+				return false, err
+			}
+			continue
 		}
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -308,6 +354,15 @@ func (c *Client) CompareAndSwap(ctx context.Context, key string, expectedExists 
 			SeqNum:         seq,
 		})
 		cancel()
+		if err != nil && isTerminalRPCError(err) {
+			return CASResult{}, mapRPCError(err)
+		}
+		if isOverloadedErr(err) {
+			if berr := sleepBackoff(ctx, attempt); berr != nil {
+				return CASResult{}, err
+			}
+			continue
+		}
 		if err == nil && !resp.NotLeader {
 			c.setLeader(addr)
 			return CASResult{
@@ -350,8 +405,12 @@ func (c *Client) Scan(ctx context.Context, prefix, startKey, endKey string, limi
 			EndKey:   endKey,
 			Limit:    uint32(max(0, limit)),
 			Stale:    ro.stale,
+			Revision: ro.rev,
 		})
 		cancel()
+		if err != nil && isTerminalRPCError(err) {
+			return nil, mapRPCError(err)
+		}
 		if err == nil && !resp.NotLeader {
 			if !ro.stale {
 				c.setLeader(addr)
@@ -404,7 +463,6 @@ func (c *Client) Status(ctx context.Context, targetAddr string) (*pb.StatusRespo
 	}
 	return nil, fmt.Errorf("client: status failed: %w", lastErr)
 }
-
 
 // AddMember adds a node to the cluster. When learner is true, it is added as a
 // non-voting learner only; when false, the leader adds it as a learner, waits

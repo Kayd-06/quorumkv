@@ -22,12 +22,12 @@ func TestMembershipChangesManySeeds(t *testing.T) {
 	}
 
 	var (
-		totalSteps      int
-		totalConfChg    int
-		totalTransfers  int
-		totalCompacts   int
-		totalSnapsSent  int
-		totalSnapsInst  int
+		totalSteps     int
+		totalConfChg   int
+		totalTransfers int
+		totalCompacts  int
+		totalSnapsSent int
+		totalSnapsInst int
 	)
 
 	for seed := int64(1); seed <= int64(numSeeds); seed++ {

@@ -112,6 +112,24 @@ func (l *raftLog) snapshot() (Snapshot, error) {
 	return l.storage.Snapshot()
 }
 
+func (l *raftLog) snapshotMetadata() (SnapshotMetadata, error) {
+	if l.pendingSnapshot != nil {
+		return SnapshotMetadata{
+			Index:     l.pendingSnapshot.Metadata.Index,
+			Term:      l.pendingSnapshot.Metadata.Term,
+			ConfState: l.pendingSnapshot.Metadata.ConfState.Clone(),
+		}, nil
+	}
+	if ms, ok := l.storage.(SnapshotMetaStorage); ok {
+		return ms.SnapshotMetadata()
+	}
+	snap, err := l.storage.Snapshot()
+	if err != nil {
+		return SnapshotMetadata{}, err
+	}
+	return snap.Metadata, nil
+}
+
 // restore stages an incoming snapshot from a leader, discarding unstable entries
 // and advancing committed to the snapshot index.
 func (l *raftLog) restore(snap Snapshot) {
@@ -231,6 +249,30 @@ func (l *raftLog) entriesFrom(lo uint64, maxCount int) ([]Entry, error) {
 		hi = lo + uint64(maxCount)
 	}
 	return l.slice(lo, hi)
+}
+
+func entrySize(e Entry) uint64 {
+	return uint64(len(e.Data)) + 24
+}
+
+// entriesFromLimited returns entries starting at lo bounded by both maxCount
+// and maxBytes, always including at least one entry when lo <= lastIndex.
+func (l *raftLog) entriesFromLimited(lo uint64, maxCount int, maxBytes uint64) ([]Entry, uint64, error) {
+	entries, err := l.entriesFrom(lo, maxCount)
+	if err != nil || len(entries) == 0 {
+		return entries, 0, err
+	}
+	var total uint64
+	limit := len(entries)
+	for i, e := range entries {
+		sz := entrySize(e)
+		if i > 0 && maxBytes > 0 && total+sz > maxBytes {
+			limit = i
+			break
+		}
+		total += sz
+	}
+	return entries[:limit], total, nil
 }
 
 // unstableEntries returns a deep copy of all entries not yet persisted.

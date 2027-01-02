@@ -72,12 +72,12 @@ func TestJepsenKVReadIndexFaults(t *testing.T) {
 	}()
 
 	wres, err := RunWorkload(ctx, cluster, WorkloadConfig{
-		Clients:     6,
-		Keys:        []string{"k1", "k2", "k3"},
-		Stale:       false,
-		IncludeDel:  true,
-		OpTimeout:   1500 * time.Millisecond,
-		Seed:        1001,
+		Clients:    6,
+		Keys:       []string{"k1", "k2", "k3"},
+		Stale:      false,
+		IncludeDel: true,
+		OpTimeout:  1500 * time.Millisecond,
+		Seed:       1001,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -137,12 +137,12 @@ func TestJepsenRegisterSingleKeyStress(t *testing.T) {
 	}()
 
 	wres, err := RunWorkload(ctx, cluster, WorkloadConfig{
-		Clients:     5,
-		Keys:        []string{"reg"},
-		Stale:       false,
-		IncludeDel:  false,
-		OpTimeout:   1500 * time.Millisecond,
-		Seed:        2002,
+		Clients:    5,
+		Keys:       []string{"reg"},
+		Stale:      false,
+		IncludeDel: false,
+		OpTimeout:  1500 * time.Millisecond,
+		Seed:       2002,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -214,12 +214,12 @@ func TestJepsenLeaseReadUnderSIGSTOP(t *testing.T) {
 	}()
 
 	wres, err := RunWorkload(ctx, cluster, WorkloadConfig{
-		Clients:     5,
-		Keys:        []string{"lease-k1", "lease-k2"},
-		Stale:       false,
-		IncludeDel:  false,
-		OpTimeout:   1500 * time.Millisecond,
-		Seed:        3003,
+		Clients:    5,
+		Keys:       []string{"lease-k1", "lease-k2"},
+		Stale:      false,
+		IncludeDel: false,
+		OpTimeout:  1500 * time.Millisecond,
+		Seed:       3003,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -370,9 +370,9 @@ func TestJepsenLeaseReadClockSkew(t *testing.T) {
 	defer mesh.Close()
 
 	var (
-		clockMu     sync.Mutex
-		frozenNode  uint64
-		frozenAt    time.Time
+		clockMu    sync.Mutex
+		frozenNode uint64
+		frozenAt   time.Time
 	)
 	makeClock := func(id uint64) func() time.Time {
 		return func() time.Time {

@@ -17,8 +17,9 @@ No third-party consensus libraries (such as `etcd/raft` or `hashicorp/raft`) are
   - Segment rotation, group-commit `fsync` batching (`Sync: true`, `GroupCommit: true` by default), torn-tail truncation on restart, and `ErrCorrupted` on CRC32C mismatch or mid-log corruption.
   - Atomic snapshots (`temp -> fsync -> rename -> dir fsync`) with safe deletion of obsolete WAL segments.
 
-- **`kv/` — Deterministic KV state machine & exactly-once sessions**
-  - Operations: `Put`, `Get`, `Delete`, `CompareAndSwap` (CAS), and lexicographical range/prefix `Scan`.
+- **`kv/` — Deterministic MVCC KV state machine & exactly-once sessions**
+  - Operations: `Put`, `Get`, `Delete`, `CompareAndSwap` (CAS), lexicographical range/prefix `Scan`, historical reads (`GetAt`, `ScanAt`), and deterministic MVCC compaction (`Compact` / `OpCompact`).
+  - **MVCC revisioned keyspace & atomic transactions**: monotonic global revision counter with per-key version histories (`CreateRev`, `ModRev`, `Version`, tombstones), flat etcd-style `Txn(Compare[], Then[], Else[])` (`OpTxn`) with single-revision atomicity, snapshot-isolated read-only transactions (`ReadTxn`, `BeginRead`), and versioned `QKV3` snapshots (backward-compatible with `QKV2` and `QKV1`).
   - **Exactly-once writes**: every mutating RPC carries `(client_id, seq_num)`. The state machine maintains a per-client deduplication table (`lastSeq` + cached `Result`) replicated through the Raft log and persisted inside KV snapshots, so retried writes after a network timeout or leader failover apply at most once.
   - **Out-of-order / duplicate sequence handling**: `seq_num == lastSeq` returns the cached result without re-applying; `seq_num < lastSeq` returns `ErrStaleSeq`.
   - **Key TTL / leases**: intentionally omitted in PR #3 to avoid wall-clock determinism hazards and scope bloat; may be added via replicated logical deadlines in a future PR.
@@ -76,6 +77,22 @@ ENDPOINTS="127.0.0.1:9081,127.0.0.1:9082,127.0.0.1:9083"
 ./bin/qkvctl --endpoints "$ENDPOINTS" cas greeting "hello world" "hello raft"
 ./bin/qkvctl --endpoints "$ENDPOINTS" scan --prefix greet --limit 10
 ./bin/qkvctl --endpoints "$ENDPOINTS" del greeting
+./bin/qkvctl --endpoints "$ENDPOINTS" get --rev 2 greeting
+./bin/qkvctl --endpoints "$ENDPOINTS" scan --prefix greet --rev 2
+./bin/qkvctl --endpoints "$ENDPOINTS" compact 4
+
+# Transaction syntax is read from stdin.
+./bin/qkvctl --endpoints "$ENDPOINTS" txn <<'EOF'
+compares:
+value("acct:a") = "100"
+
+success requests:
+put acct:a 70
+put acct:b 80
+
+failure requests:
+get acct:a
+EOF
 ```
 
 ### Using `curl` (HTTP/JSON Gateway)
@@ -161,6 +178,13 @@ curl -X DELETE http://127.0.0.1:8081/v1/members/1
 - `KV.RemoveMember(RemoveMemberRequest{node_id}) -> RemoveMemberResponse{not_leader, leader_hint}`
 - `KV.ListMembers(ListMembersRequest{}) -> ListMembersResponse{members, leader_id, term}`
 - `KV.TransferLeader(TransferLeaderRequest{target_id}) -> TransferLeaderResponse{not_leader, leader_hint}`
+- `KV.Txn(TxnRequest{compare, then_ops, else_ops, client_id, seq_num}) -> TxnResponse{succeeded, revision, responses, duplicate}`
+- `KV.ReadTxn(ReadTxnRequest{revision, ops, stale}) -> ReadTxnResponse{revision, responses}`
+- `KV.Compact(CompactRequest{revision, client_id, seq_num}) -> CompactResponse{compacted, compacted_revision, revision, duplicate}`
+
+`Get` and `Scan` accept `revision` (0 = latest) and return MVCC metadata.
+`Put`, `Delete`, and `CompareAndSwap` responses include the assigned `revision`.
+A compacted or future revision returns gRPC `OutOfRange`.
 
 ### HTTP/JSON Gateway
 
@@ -168,7 +192,9 @@ curl -X DELETE http://127.0.0.1:8081/v1/members/1
 - `GET /v1/kv/{key}[?stale=true]`
 - `DELETE /v1/kv/{key}[?client_id=0&seq_num=0]`
 - `POST /v1/cas/{key}` — body `{"expected":"...","expected_exists":true,"new_value":"...","client_id":0,"seq_num":0}`
-- `GET /v1/scan?prefix=...&start=...&end=...&limit=...&stale=false`
+- `GET /v1/scan?prefix=...&start=...&end=...&limit=...&stale=false&rev=N`
+- `GET /v1/kv/{key}?rev=N`
+- `POST /v1/txn`, `POST /v1/readtxn`, `POST /v1/compact`
 - `GET /v1/members`, `POST /v1/members`, `POST /v1/members/{id}/promote`, `DELETE /v1/members/{id}`, `POST /v1/leader/transfer`
 - `GET /v1/status`, `GET /healthz`, `GET /readyz`, `GET /metrics`
 
@@ -227,7 +253,7 @@ go run ./bench -csv bench/results.csv
 
 ## Verification
 
-`quorumkv` is verified at two independent levels: deterministic in-memory simulation (`sim/`, 2,400+ seeds) and **real multi-process Jepsen-style linearizability verification** (`jepsen/`) checked with [Porcupine](https://github.com/anishathalye/porcupine).
+`quorumkv` is verified at three independent levels: **formal TLA+ model checking** ([`spec/quorumkv.tla`](spec/README.md) with TLC, verifying ElectionSafety, LogMatching, LeaderCompleteness, StateMachineSafety, CommittedEntriesNeverLost, OneConfChangeInFlight, and MembershipConsistent plus reproducing the seed-1097 bug), deterministic in-memory simulation (`sim/`, 2,400+ seeds), and **real multi-process Jepsen-style linearizability verification** (`jepsen/`) checked with [Porcupine](https://github.com/anishathalye/porcupine).
 
 ### What is checked (`jepsen/`)
 
@@ -258,6 +284,10 @@ go run ./bench -csv bench/results.csv
 
 \* On Linux, Go's `time.Now()` reads `CLOCK_MONOTONIC`, which continues advancing while a process is frozen by `SIGSTOP`. Consequently, a pause longer than the lease window expires the lease before `SIGCONT` returns — leaving only the narrow race window between `hasValidLease()` and socket write.  
 \*\* When the leader-lease clock assumption (`drift < election_timeout / 2`) is violated via honest clock injection (`server.Config.Clock`), an isolated old leader serves a stale value (`"v1"` after `"v2"` committed on the new majority leader). Porcupine catches the exact linearizability violation (`Illegal`) and writes the counterexample HTML visualization. Use default **ReadIndex** whenever strict linearizability is required without bounded-clock guarantees.
+
+MVCC verification adds `TestKVSimRandomizedTxnAndCompaction` (40 seeds, 640 steps, 157 compactions, 0 violations) and `TestJepsenMVCCTxnFaults` (621 ops, 2 faults, Porcupine `Ok`). `TestMVCCCheckerCatchesHalfAppliedTxn` confirms the checker rejects a half-applied transaction (`Illegal`).
+
+MVCC cluster benchmarks are in [docs/src/benchmarks.md](docs/src/benchmarks.md), produced by `go run ./bench -mvcc -csv bench/results_mvcc.csv`.
 
 ### Benchmarks (3-Node and 5-Node, `fsync=true`)
 

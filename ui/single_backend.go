@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/Kayd-06/quorumkv/client"
@@ -14,8 +15,10 @@ import (
 type SingleNodeBackend struct {
 	srv        *server.Server
 	demoFaults bool
+	mu         sync.Mutex
 	prevOps    int64
 	prevTime   time.Time
+	lastTput   float64
 }
 
 func NewSingleNodeBackend(srv *server.Server, demoFaults bool) *SingleNodeBackend {
@@ -35,15 +38,27 @@ func (b *SingleNodeBackend) Subscribe() (<-chan server.RaftEvent, func()) {
 func (b *SingleNodeBackend) Snapshot() ClusterSnapshot {
 	st := b.srv.NodeState()
 	now := time.Now()
+	b.mu.Lock()
 	dt := now.Sub(b.prevTime).Seconds()
-	var tput float64
-	if dt > 0.05 && st.OpsTotal >= b.prevOps {
-		tput = float64(st.OpsTotal-b.prevOps) / dt
+	if dt > 0.05 {
+		if st.OpsTotal >= b.prevOps {
+			b.lastTput = float64(st.OpsTotal-b.prevOps) / dt
+		}
 		b.prevOps = st.OpsTotal
 		b.prevTime = now
 	}
+	tput := b.lastTput
+	b.mu.Unlock()
+
+	rawKeys := b.srv.LocalKeys(50)
+	keys := make([]KVEntry, 0, len(rawKeys))
+	for _, it := range rawKeys {
+		keys = append(keys, KVEntry{Key: it.Key, Value: string(it.Value)})
+	}
+
 	return ClusterSnapshot{
 		DemoFaults: b.demoFaults,
+		Keys:       keys,
 		Nodes: []NodeSnapshot{{
 			ID:            st.NodeID,
 			Alive:         true,
