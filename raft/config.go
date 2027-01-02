@@ -6,7 +6,12 @@ import (
 	"math/rand"
 )
 
-const defaultMaxEntriesPerMsg = 64
+const (
+	defaultMaxEntriesPerMsg = 64
+	defaultMaxSizePerMsg    = 1 << 20 // 1 MiB
+	defaultMaxInflightMsgs  = 256
+	defaultMaxInflightBytes = 8 << 20 // 8 MiB
+)
 
 // Config holds the configuration for a Raft node.
 type Config struct {
@@ -30,6 +35,15 @@ type Config struct {
 	// MaxEntriesPerMsg caps the number of log entries per AppendEntries RPC.
 	// Defaults to 64 if <= 0.
 	MaxEntriesPerMsg int
+	// MaxSizePerMsg caps the approximate total payload bytes per AppendEntries RPC
+	// (at least one entry is always sent). Defaults to 1 MiB if 0.
+	MaxSizePerMsg uint64
+	// MaxInflightMsgs caps the number of in-flight AppendEntries RPCs per follower
+	// in StateReplicate. Defaults to 256 if <= 0.
+	MaxInflightMsgs int
+	// MaxInflightBytes caps the total in-flight entry bytes per follower in
+	// StateReplicate. Defaults to 8 MiB if 0.
+	MaxInflightBytes uint64
 	// PreVote enables the PreVote extension (Raft dissertation section 9.6) to
 	// prevent partitioned nodes from disrupting an active leader.
 	PreVote bool

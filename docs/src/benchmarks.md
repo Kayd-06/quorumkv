@@ -80,3 +80,26 @@ Measured with `go run ./bench -mvcc -csv bench/results_mvcc.csv` on `linux/amd64
 | txn_after_compact_2ops | 8 | 640 | 2964 | 2.353 ms | 6.223 ms |
 
 These are single runs on a shared machine, so small differences between nearby rows are not meaningful. A 2-key transaction is close to a plain put at low and moderate client counts. At 32 clients, the transaction workload is slower than plain puts, especially on 5 nodes. On 5 nodes, increasing a transaction from 2 to 8 puts lowers throughput. The 3-node 8-put row did not show that drop in this run.
+
+## Replication Pipelining (3-Node Writes, `fsync=true`)
+
+Measured on the same host (`linux/amd64`, 8 CPUs, `go1.27.3`, local TCP loopback, `fsync=true`) before (`26fbe4c`) and after (`2a9fe08`) adding per-follower `Progress` states and optimistic pipelining:
+
+```bash
+go run ./bench -mvcc -csv bench/results_mvcc.csv
+```
+
+| Workload | Clients | Ops | Before (ops/s) | Before p50 / p99 | After (ops/s) | After p50 / p99 | Speedup |
+|---|---:|---:|---:|---|---:|---|---:|
+| 3-node put | 1 | 200 | 1,074 | 0.838 ms / 1.810 ms | 1,660 | 0.533 ms / 1.265 ms | 1.55x |
+| 3-node put | 8 | 640 | 4,360 | 1.778 ms / 2.970 ms | 7,467 | 0.977 ms / 1.902 ms | 1.71x |
+| 3-node put | 32 | 1,280 | 9,917 | 3.105 ms / 4.999 ms | 18,869 | 1.659 ms / 3.473 ms | 1.90x |
+
+### Raft Core Microbenchmarks
+
+```bash
+go test -bench='BenchmarkInflights|BenchmarkPipelined' -benchmem -count=1 ./raft/ -run='^$'
+```
+
+- `BenchmarkInflightsAddFree-8`: `4.452 ns/op`, `0 B/op`, `0 allocs/op`
+- `BenchmarkPipelinedProposeAndAck-8`: `994.3 ns/op`, `656 B/op`, `7 allocs/op`

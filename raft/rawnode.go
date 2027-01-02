@@ -58,7 +58,10 @@ func (rn *RawNode) MatchIndex(id NodeID) uint64 {
 	if id == rn.raft.id {
 		return rn.raft.log.lastIndex()
 	}
-	return rn.raft.matchIndex[id]
+	if pr, ok := rn.raft.progress[id]; ok {
+		return pr.Match
+	}
+	return 0
 }
 
 // Tick advances the node's logical clock by one tick.
