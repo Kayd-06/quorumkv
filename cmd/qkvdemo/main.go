@@ -410,7 +410,7 @@ func main() {
 
 	backend := newDemoBackend(cluster)
 	if *seedData {
-		_ = backend.PutKey("cluster", "quorumkv-v0.1.0")
+		_ = backend.PutKey("cluster", "quorumkv-v0.2.0")
 		_ = backend.PutKey("consensus", "raft-readindex")
 		_ = backend.PutKey("nodes", "5")
 	}

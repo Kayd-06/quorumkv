@@ -22,6 +22,10 @@ qkvctl --endpoints 10.0.0.1:7001 leader transfer 2
 qkvctl --endpoints 10.0.0.1:7001 member remove 4
 ```
 
+### Upgrading from v0.1.0 to v0.2.0
+
+v0.2.0 writes `QKV3` snapshots and reads `QKV1`, `QKV2`, and `QKV3` snapshots. Back up each node's data directory and upgrade all nodes together. Downgrading to v0.1.0 is not supported once v0.2.0 has written `QKV3` snapshots or transaction and compaction log entries.
+
 ## Flow Control & Backpressure Tuning
 
 quorumkv enforces two bounded write-path limits on the leader to keep memory bounded under overload and prevent a stalled or slow follower from exhausting heap:
@@ -30,7 +34,7 @@ quorumkv enforces two bounded write-path limits on the leader to keep memory bou
 |---|---:|---|
 | `--proposal-queue-size` (`server.Config.ProposalQueueSize`) | `256` | Bounded buffered channel between gRPC/HTTP handlers and the Raft loop. When full, new writes fail fast instead of queueing unbounded goroutines. |
 | `--max-uncommitted-bytes` (`raft.Config.MaxUncommittedEntriesSize`) | `16 MiB` | Caps aggregate payload bytes of uncommitted entries on the leader. |
-| `raft.Config.MaxInflightMsgs` / `MaxInflightBytes` | `256` / `8 MiB` | Caps in-flight pipelined `AppendEntries` per follower in `StateReplicate`. |
+| `--max-inflight-msgs` / `--max-inflight-bytes` (`raft.Config.MaxInflightMsgs` / `MaxInflightBytes`) | `256` / `8 MiB` | Caps in-flight pipelined `AppendEntries` per follower in `StateReplicate`. |
 | `raft.Config.MaxSizePerMsg` / `MaxEntriesPerMsg` | `1 MiB` / `64` | Caps payload bytes and entry count per `AppendEntries` RPC. |
 
 ### Safety & Recovery Guarantees
