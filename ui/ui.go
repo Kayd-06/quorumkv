@@ -99,6 +99,11 @@ func NewHandler(b Backend) http.Handler {
 		ch, unsub := b.Subscribe()
 		defer unsub()
 
+		// Flush headers and an initial SSE comment immediately so EventSource.onopen
+		// fires right away even on a quiet node with no events yet.
+		_, _ = w.Write([]byte(": connected\n\n"))
+		flusher.Flush()
+
 		keepalive := time.NewTicker(10 * time.Second)
 		defer keepalive.Stop()
 		for {

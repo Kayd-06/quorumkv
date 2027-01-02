@@ -17,10 +17,12 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "Commands:")
 	fmt.Fprintln(os.Stderr, "  put <key> <value>")
-	fmt.Fprintln(os.Stderr, "  get [--stale] <key>")
+	fmt.Fprintln(os.Stderr, "  get [--stale] [--rev N] <key>")
 	fmt.Fprintln(os.Stderr, "  del <key>")
 	fmt.Fprintln(os.Stderr, "  cas <key> <expected_value|__absent__> <new_value>")
-	fmt.Fprintln(os.Stderr, "  scan [--prefix P] [--start S] [--end E] [--limit N] [--stale]")
+	fmt.Fprintln(os.Stderr, "  scan [--prefix P] [--start S] [--end E] [--limit N] [--stale] [--rev N]")
+	fmt.Fprintln(os.Stderr, "  compact <revision>")
+	fmt.Fprintln(os.Stderr, "  txn            read a transaction from stdin")
 	fmt.Fprintln(os.Stderr, "  status")
 	fmt.Fprintln(os.Stderr, "  member add [--learner] <id> <grpc_addr>")
 	fmt.Fprintln(os.Stderr, "  member promote <id>")
@@ -77,25 +79,35 @@ func main() {
 	case "get":
 		fs := flag.NewFlagSet("get", flag.ExitOnError)
 		stale := fs.Bool("stale", false, "allow stale/serializable local read")
+		rev := fs.Uint64("rev", 0, "read the key as of this MVCC revision (0 = latest)")
 		_ = fs.Parse(subArgs)
 		if fs.NArg() != 1 {
-			fmt.Fprintln(os.Stderr, "usage: qkvctl get [--stale] <key>")
+			fmt.Fprintln(os.Stderr, "usage: qkvctl get [--stale] [--rev N] <key>")
 			os.Exit(2)
 		}
 		var opts []client.GetOption
 		if *stale {
 			opts = append(opts, client.WithStale())
 		}
-		val, found, err := cl.Get(ctx, fs.Arg(0), opts...)
+		if *rev != 0 {
+			opts = append(opts, client.WithRevision(*rev))
+		}
+		res, err := cl.GetWithRevision(ctx, fs.Arg(0), opts...)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "get failed: %v\n", err)
 			os.Exit(1)
 		}
-		if !found {
+		if *rev != 0 {
+			fmt.Printf("revision: %d\n", res.Revision)
+		}
+		if !res.Found {
 			fmt.Println("(not found)")
 			os.Exit(1)
 		}
-		fmt.Println(string(val))
+		if *rev != 0 {
+			fmt.Printf("create_revision: %d\nmod_revision: %d\nversion: %d\n", res.KV.CreateRevision, res.KV.ModRevision, res.KV.Version)
+		}
+		fmt.Println(string(res.KV.Value))
 
 	case "del":
 		if len(subArgs) != 1 {
@@ -133,18 +145,52 @@ func main() {
 		endKey := fs.String("end", "", "end key (exclusive)")
 		limit := fs.Int("limit", 0, "max items (0 = unlimited)")
 		stale := fs.Bool("stale", false, "allow stale/serializable local scan")
+		rev := fs.Uint64("rev", 0, "scan as of this MVCC revision (0 = latest)")
 		_ = fs.Parse(subArgs)
 		var opts []client.GetOption
 		if *stale {
 			opts = append(opts, client.WithStale())
 		}
-		items, err := cl.Scan(ctx, *prefix, *startKey, *endKey, *limit, opts...)
+		if *rev != 0 {
+			opts = append(opts, client.WithRevision(*rev))
+		}
+		res, err := cl.ScanWithRevision(ctx, *prefix, *startKey, *endKey, *limit, opts...)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "scan failed: %v\n", err)
 			os.Exit(1)
 		}
-		for _, it := range items {
-			fmt.Printf("%s=%s\n", it.Key, string(it.Value))
+		if *rev != 0 {
+			fmt.Printf("revision: %d\n", res.Revision)
+		}
+		for _, it := range res.Items {
+			if *rev != 0 {
+				fmt.Printf("%s=%s create_revision=%d mod_revision=%d version=%d\n", it.Key, string(it.Value), it.CreateRevision, it.ModRevision, it.Version)
+			} else {
+				fmt.Printf("%s=%s\n", it.Key, string(it.Value))
+			}
+		}
+
+	case "compact":
+		if len(subArgs) != 1 {
+			fmt.Fprintln(os.Stderr, "usage: qkvctl compact <revision>")
+			os.Exit(2)
+		}
+		rev, err := strconv.ParseUint(subArgs[0], 10, 64)
+		if err != nil || rev == 0 {
+			fmt.Fprintln(os.Stderr, "compact: revision must be a positive integer")
+			os.Exit(2)
+		}
+		res, err := cl.Compact(ctx, rev)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "compact failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("compacted_revision=%d revision=%d duplicate=%v\n", res.CompactedRevision, res.Revision, res.Duplicate)
+
+	case "txn":
+		if err := runTxn(ctx, cl, subArgs); err != nil {
+			fmt.Fprintf(os.Stderr, "txn failed: %v\n", err)
+			os.Exit(1)
 		}
 
 	case "status":

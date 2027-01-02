@@ -192,8 +192,14 @@ func FinalizeHistory(ops []porcupine.Operation) []porcupine.Operation {
 	pendingReturn := maxReturn - minCall + 1
 	for i := range out {
 		out[i].Call -= minCall
-		kvOut := out[i].Output.(KVOutput)
-		if kvOut.Unknown {
+		isUnknown := false
+		switch o := out[i].Output.(type) {
+		case KVOutput:
+			isUnknown = o.Unknown
+		case MVCCOutput:
+			isUnknown = o.Unknown
+		}
+		if isUnknown {
 			out[i].Return = pendingReturn
 		} else {
 			out[i].Return -= minCall
@@ -222,7 +228,14 @@ func CheckHistory(name string, model porcupine.Model, rawOps []porcupine.Operati
 	ops := FinalizeHistory(rawOps)
 	completed, unknown := 0, 0
 	for _, op := range ops {
-		if op.Output.(KVOutput).Unknown {
+		isUnknown := false
+		switch o := op.Output.(type) {
+		case KVOutput:
+			isUnknown = o.Unknown
+		case MVCCOutput:
+			isUnknown = o.Unknown
+		}
+		if isUnknown {
 			unknown++
 		} else {
 			completed++
