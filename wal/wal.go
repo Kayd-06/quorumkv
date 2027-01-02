@@ -629,6 +629,18 @@ func (s *Store) Snapshot() (raft.Snapshot, error) {
 	return s.snapshot.Clone(), nil
 }
 
+// SnapshotMetadata implements raft.SnapshotMetaStorage without copying the
+// snapshot payload bytes.
+func (s *Store) SnapshotMetadata() (raft.SnapshotMetadata, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return raft.SnapshotMetadata{
+		Index:     s.snapshot.Metadata.Index,
+		Term:      s.snapshot.Metadata.Term,
+		ConfState: s.snapshot.Metadata.ConfState.Clone(),
+	}, nil
+}
+
 // SaveSnapshot implements raft.Storage, atomically persisting a local snapshot.
 func (s *Store) SaveSnapshot(snap raft.Snapshot) error {
 	if snap.IsEmpty() {

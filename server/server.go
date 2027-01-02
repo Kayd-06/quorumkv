@@ -18,19 +18,21 @@ import (
 	"github.com/Kayd-06/quorumkv/raft"
 	"github.com/Kayd-06/quorumkv/wal"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 const maxGRPCMsgSize = 64 * 1024 * 1024 // 64 MiB for large InstallSnapshot transfers
 
 // Config configures a quorumkv server node.
 type Config struct {
-	ID       raft.NodeID
-	Peers    map[raft.NodeID]string // nodeID -> gRPC address (optional when JoinAddrs is set)
-	JoinAddrs []string              // existing cluster gRPC addresses to join as a new node
-	DataDir  string
-	GRPCAddr string
-	HTTPAddr string
+	ID        raft.NodeID
+	Peers     map[raft.NodeID]string // nodeID -> gRPC address (optional when JoinAddrs is set)
+	JoinAddrs []string               // existing cluster gRPC addresses to join as a new node
+	DataDir   string
+	GRPCAddr  string
+	HTTPAddr  string
 
 	TickInterval      time.Duration
 	ElectionTick      int
@@ -40,14 +42,26 @@ type Config struct {
 	// required before AddMember(learner=false) auto-promotes a learner to voter.
 	// Defaults to 10 entries.
 	CatchUpThreshold uint64
+	// ProposalQueueSize bounds the server's buffered proposal channel.
+	// When full, incoming proposals fail fast with ErrProposalDropped
+	// (gRPC ResourceExhausted / HTTP 429). Defaults to 256.
+	ProposalQueueSize int
+	// MaxUncommittedEntriesSize caps aggregate uncommitted proposal bytes on the
+	// leader (defaults to 16 MiB). Proposals over the cap fail fast with
+	// ErrProposalDropped while at least one entry and ConfChanges are always permitted.
+	MaxUncommittedEntriesSize uint64
+	// Optional Raft pipelining caps (0 uses Raft defaults).
+	MaxSizePerMsg    uint64
+	MaxInflightMsgs  int
+	MaxInflightBytes uint64
 	// EnableLeaseRead enables the optional leader-lease linearizable read path
 	// (avoids a ReadIndex heartbeat RTT). Assumes bounded clock drift between
 	// nodes strictly less than (ElectionTick/2) * TickInterval.
 	EnableLeaseRead bool
 	// Clock optionally overrides time.Now for leader-lease checks (defaults to time.Now).
-	Clock func() time.Time
-	Sync  bool
-	WALSegmentSize  int64
+	Clock          func() time.Time
+	Sync           bool
+	WALSegmentSize int64
 }
 
 func (c *Config) setDefaults() {
@@ -139,6 +153,7 @@ type Server struct {
 	readCh     chan readIndexCall
 	statusCh   chan chan raft.Status
 	stopCh     chan struct{}
+	sseStopCh  chan struct{}
 	doneCh     chan struct{}
 	stopOnce   sync.Once
 	removeOnce sync.Once
@@ -154,20 +169,24 @@ type Server struct {
 	peersMu sync.RWMutex
 	peers   map[raft.NodeID]string
 
-	reqPutTotal    atomic.Int64
-	reqGetTotal    atomic.Int64
-	reqDelTotal    atomic.Int64
-	reqCASTotal    atomic.Int64
-	reqScanTotal   atomic.Int64
-	reqReadIdx     atomic.Int64
-	reqLeaseRead   atomic.Int64
-	reqStaleRead   atomic.Int64
-	reqNotLeader   atomic.Int64
-	cachedStatusMu sync.RWMutex
-	cachedStatus   raft.Status
-	events         *eventBroker
-	logCacheMu     sync.Mutex
-	logCache       []LogEntryView
+	reqPutTotal        atomic.Int64
+	reqGetTotal        atomic.Int64
+	reqDelTotal        atomic.Int64
+	reqCASTotal        atomic.Int64
+	reqScanTotal       atomic.Int64
+	reqTxnTotal        atomic.Int64
+	reqReadTxnTotal    atomic.Int64
+	reqCompactTotal    atomic.Int64
+	reqReadIdx         atomic.Int64
+	reqLeaseRead       atomic.Int64
+	reqStaleRead       atomic.Int64
+	reqNotLeader       atomic.Int64
+	reqProposalDropped atomic.Int64
+	cachedStatusMu     sync.RWMutex
+	cachedStatus       raft.Status
+	events             *eventBroker
+	logCacheMu         sync.Mutex
+	logCache           []LogEntryView
 
 	fwdMu      sync.Mutex
 	fwdClients map[string]pb.KVClient
@@ -286,16 +305,28 @@ func Start(cfg Config) (*Server, error) {
 		slices.Sort(peerIDs)
 	}
 
+	maxUncommitted := cfg.MaxUncommittedEntriesSize
+	if maxUncommitted == 0 {
+		maxUncommitted = 16 << 20 // 16 MiB default
+	}
+	proposalQueueSize := cfg.ProposalQueueSize
+	if proposalQueueSize <= 0 {
+		proposalQueueSize = 256
+	}
 	rn, err := raft.NewRawNode(raft.Config{
-		ID:            cfg.ID,
-		Peers:         peerIDs,
-		PeerAddrs:     peers,
-		Join:          isJoin,
-		ElectionTick:  cfg.ElectionTick,
-		HeartbeatTick: cfg.HeartbeatTick,
-		PreVote:       true,
-		Storage:       ws,
-		Rand:          rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(cfg.ID)*1000003)),
+		ID:                        cfg.ID,
+		Peers:                     peerIDs,
+		PeerAddrs:                 peers,
+		Join:                      isJoin,
+		ElectionTick:              cfg.ElectionTick,
+		HeartbeatTick:             cfg.HeartbeatTick,
+		MaxSizePerMsg:             cfg.MaxSizePerMsg,
+		MaxInflightMsgs:           cfg.MaxInflightMsgs,
+		MaxInflightBytes:          cfg.MaxInflightBytes,
+		MaxUncommittedEntriesSize: maxUncommitted,
+		PreVote:                   true,
+		Storage:                   ws,
+		Rand:                      rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(cfg.ID)*1000003)),
 	})
 	if err != nil {
 		_ = grpcLis.Close()
@@ -331,13 +362,14 @@ func Start(cfg Config) (*Server, error) {
 		transport:      tr,
 		grpcLis:        grpcLis,
 		stepCh:         make(chan raft.Message, 512),
-		proposeCh:      make(chan proposeCall, 256),
+		proposeCh:      make(chan proposeCall, proposalQueueSize),
 		confCh:         make(chan confChangeCall, 32),
 		transferCh:     make(chan transferLeaderCall, 16),
 		progressCh:     make(chan memberProgressCall, 32),
 		readCh:         make(chan readIndexCall, 256),
 		statusCh:       make(chan chan raft.Status, 32),
 		stopCh:         make(chan struct{}),
+		sseStopCh:      make(chan struct{}),
 		doneCh:         make(chan struct{}),
 		applied:        applied,
 		lastSnapIdx:    snap.Metadata.Index,
@@ -403,6 +435,9 @@ func (s *Server) Done() <-chan struct{} {
 // Stop gracefully shuts down HTTP, gRPC, the Raft loop, transport, and WAL.
 func (s *Server) Stop() {
 	s.stopOnce.Do(func() {
+		// Unblock any active SSE streams before shutting down HTTP so Shutdown
+		// does not stall for the full 2-second timeout.
+		close(s.sseStopCh)
 		if s.httpSrv != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = s.httpSrv.Shutdown(ctx)
@@ -576,6 +611,9 @@ func (s *Server) handleProposeBatch(batch []proposeCall) {
 	}
 	firstIdx, term, err := s.rn.ProposeBatch(datas)
 	if err != nil {
+		if errors.Is(err, raft.ErrProposalDropped) {
+			s.reqProposalDropped.Add(int64(len(batch)))
+		}
 		for _, req := range batch {
 			req.ch <- proposeOutcome{err: err}
 		}
@@ -856,10 +894,11 @@ func (s *Server) proposeCommand(ctx context.Context, cmd kv.Command) (kv.Result,
 	ch := make(chan proposeOutcome, 1)
 	select {
 	case s.proposeCh <- proposeCall{data: raw, ch: ch}:
-	case <-ctx.Done():
-		return kv.Result{}, ctx.Err()
 	case <-s.doneCh:
 		return kv.Result{}, raft.ErrStopped
+	default:
+		s.reqProposalDropped.Add(1)
+		return kv.Result{}, raft.ErrProposalDropped
 	}
 	select {
 	case out := <-ch:
@@ -951,6 +990,13 @@ func isRetryableLeaderErr(err error) bool {
 	return errors.Is(err, raft.ErrNotLeader) || errors.Is(err, raft.ErrTransferInProgress)
 }
 
+func writeStatusError(err error) error {
+	if errors.Is(err, raft.ErrProposalDropped) {
+		return status.Error(codes.ResourceExhausted, "proposal dropped: cluster overloaded, retry with jittered backoff")
+	}
+	return err
+}
+
 func (s *Server) Send(ctx context.Context, req *pb.SendRequest) (*pb.SendResponse, error) {
 	for _, pm := range req.Messages {
 		m := fromProtoMessage(pm)
@@ -966,6 +1012,9 @@ func (s *Server) Send(ctx context.Context, req *pb.SendRequest) (*pb.SendRespons
 }
 
 func (s *Server) Put(ctx context.Context, req *pb.PutRequest) (*pb.PutResponse, error) {
+	if req.Key == "" {
+		return nil, status.Error(codes.InvalidArgument, "key is required")
+	}
 	s.reqPutTotal.Add(1)
 	res, err := s.proposeCommand(ctx, kv.Command{
 		Op:       kv.OpPut,
@@ -979,30 +1028,47 @@ func (s *Server) Put(ctx context.Context, req *pb.PutRequest) (*pb.PutResponse, 
 		return &pb.PutResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, writeStatusError(err)
 	}
-	return &pb.PutResponse{Duplicate: res.Duplicate}, nil
+	return &pb.PutResponse{Duplicate: res.Duplicate, Revision: res.Revision}, nil
 }
 
 func (s *Server) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, error) {
+	if req.Key == "" {
+		return nil, status.Error(codes.InvalidArgument, "key is required")
+	}
 	s.reqGetTotal.Add(1)
 	if req.Stale {
 		s.reqStaleRead.Add(1)
-		val, ok := s.kvStore.Get(req.Key)
-		return &pb.GetResponse{Found: ok, Value: val}, nil
-	}
-	if err := s.waitLinearizableRead(ctx); err != nil {
+	} else if err := s.waitLinearizableRead(ctx); err != nil {
 		if isRetryableLeaderErr(err) {
 			s.reqNotLeader.Add(1)
 			return &pb.GetResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
 		}
 		return nil, err
 	}
-	val, ok := s.kvStore.Get(req.Key)
-	return &pb.GetResponse{Found: ok, Value: val}, nil
+	kvv, ok, err := s.kvStore.GetAt(req.Key, req.Revision)
+	if err != nil {
+		return nil, mvccStatusError(err)
+	}
+	readRev := req.Revision
+	if readRev == 0 {
+		readRev = s.kvStore.Revision()
+	}
+	return &pb.GetResponse{
+		Found:          ok,
+		Value:          kvv.Value,
+		Revision:       readRev,
+		CreateRevision: kvv.CreateRev,
+		ModRevision:    kvv.ModRev,
+		Version:        kvv.Version,
+	}, nil
 }
 
 func (s *Server) Delete(ctx context.Context, req *pb.DeleteRequest) (*pb.DeleteResponse, error) {
+	if req.Key == "" {
+		return nil, status.Error(codes.InvalidArgument, "key is required")
+	}
 	s.reqDelTotal.Add(1)
 	res, err := s.proposeCommand(ctx, kv.Command{
 		Op:       kv.OpDelete,
@@ -1015,12 +1081,15 @@ func (s *Server) Delete(ctx context.Context, req *pb.DeleteRequest) (*pb.DeleteR
 		return &pb.DeleteResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, writeStatusError(err)
 	}
-	return &pb.DeleteResponse{Deleted: res.Deleted, Duplicate: res.Duplicate}, nil
+	return &pb.DeleteResponse{Deleted: res.Deleted, Duplicate: res.Duplicate, Revision: res.Revision}, nil
 }
 
 func (s *Server) CompareAndSwap(ctx context.Context, req *pb.CASRequest) (*pb.CASResponse, error) {
+	if req.Key == "" {
+		return nil, status.Error(codes.InvalidArgument, "key is required")
+	}
 	s.reqCASTotal.Add(1)
 	res, err := s.proposeCommand(ctx, kv.Command{
 		Op:             kv.OpCAS,
@@ -1036,13 +1105,14 @@ func (s *Server) CompareAndSwap(ctx context.Context, req *pb.CASRequest) (*pb.CA
 		return &pb.CASResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, writeStatusError(err)
 	}
 	return &pb.CASResponse{
 		Swapped:       res.Swapped,
 		CurrentExists: res.CurrentExists,
 		CurrentValue:  res.CurrentValue,
 		Duplicate:     res.Duplicate,
+		Revision:      res.Revision,
 	}, nil
 }
 
@@ -1059,12 +1129,11 @@ func (s *Server) Scan(ctx context.Context, req *pb.ScanRequest) (*pb.ScanRespons
 			return nil, err
 		}
 	}
-	items := s.kvStore.Scan(req.Prefix, req.StartKey, req.EndKey, int(req.Limit))
-	pbItems := make([]*pb.KeyValue, len(items))
-	for i, it := range items {
-		pbItems[i] = &pb.KeyValue{Key: it.Key, Value: it.Value}
+	items, readRev, err := s.kvStore.ScanAt(req.Prefix, req.StartKey, req.EndKey, int(req.Limit), req.Revision)
+	if err != nil {
+		return nil, mvccStatusError(err)
 	}
-	return &pb.ScanResponse{Items: pbItems}, nil
+	return &pb.ScanResponse{Items: itemsToProto(items), Revision: readRev}, nil
 }
 
 func (s *Server) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.StatusResponse, error) {
