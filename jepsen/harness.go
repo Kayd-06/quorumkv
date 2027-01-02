@@ -28,13 +28,14 @@ type NodeProcess struct {
 	DataDir   string
 	LeaseRead bool
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	paused  bool
-	stopped bool
-	joinArg string
-	peers   string
-	binPath string
+	mu        sync.Mutex
+	cmd       *exec.Cmd
+	paused    bool
+	stopped   bool
+	joinArg   string
+	peers     string
+	binPath   string
+	extraArgs []string
 }
 
 // Cluster manages N real quorumkv processes wired through a ProxyMesh.
@@ -45,6 +46,9 @@ type Cluster struct {
 	Nodes   map[uint64]*NodeProcess
 	NodeIDs []uint64
 	Lease   bool
+	// ExtraArgs are appended to every node's quorumkv command line (for example
+	// benchmark knobs such as --max-inflight-msgs=1).
+	ExtraArgs []string
 
 	mu sync.Mutex
 }
@@ -84,14 +88,20 @@ func reservePorts(ip string, n int) ([]int, error) {
 // StartCluster boots n real quorumkv processes on localhost with per-node data
 // directories and a zero-root per-link TCP proxy mesh between them.
 func StartCluster(binPath, baseDir string, n int, leaseRead bool) (*Cluster, error) {
+	return StartClusterWithArgs(binPath, baseDir, n, leaseRead, nil)
+}
+
+// StartClusterWithArgs is StartCluster with extra quorumkv flags applied to every node.
+func StartClusterWithArgs(binPath, baseDir string, n int, leaseRead bool, extraArgs []string) (*Cluster, error) {
 	mesh := NewProxyMesh()
 	c := &Cluster{
-		BinPath: binPath,
-		BaseDir: baseDir,
-		Proxy:   mesh,
-		Nodes:   make(map[uint64]*NodeProcess, n),
-		NodeIDs: make([]uint64, 0, n),
-		Lease:   leaseRead,
+		BinPath:   binPath,
+		BaseDir:   baseDir,
+		Proxy:     mesh,
+		Nodes:     make(map[uint64]*NodeProcess, n),
+		NodeIDs:   make([]uint64, 0, n),
+		Lease:     leaseRead,
+		ExtraArgs: extraArgs,
 	}
 
 	var peerParts []string
@@ -124,6 +134,7 @@ func StartCluster(binPath, baseDir string, n int, leaseRead bool) (*Cluster, err
 			DataDir:   dataDir,
 			LeaseRead: leaseRead,
 			binPath:   binPath,
+			extraArgs: extraArgs,
 		}
 		c.Nodes[id] = np
 		c.NodeIDs = append(c.NodeIDs, id)
@@ -173,6 +184,7 @@ func (n *NodeProcess) Start() error {
 		args = append(args, fmt.Sprintf("--peers=%s", n.peers))
 	}
 
+	args = append(args, n.extraArgs...)
 	cmd := exec.Command(n.binPath, args...)
 	logFile, err := os.OpenFile(filepath.Join(n.DataDir, "node.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err == nil {
@@ -286,6 +298,63 @@ func (c *Cluster) FindLeader() uint64 {
 		return 0
 	}
 	return st.LeaderId
+}
+
+// AddNode starts a new node process, registers it with the fault proxy, and
+// promotes it into the cluster as a voter without removing it.
+func (c *Cluster) AddNode(newID uint64) (*NodeProcess, error) {
+	ip := fmt.Sprintf("127.0.0.%d", 100+newID)
+	ports, err := reservePorts(ip, 2)
+	if err != nil {
+		return nil, err
+	}
+	grpcAddr := fmt.Sprintf("%s:%d", ip, ports[0])
+	httpAddr := fmt.Sprintf("%s:%d", ip, ports[1])
+	proxyAddr, err := c.Proxy.RegisterNode(newID, ip, grpcAddr)
+	if err != nil {
+		return nil, err
+	}
+	dataDir := filepath.Join(c.BaseDir, fmt.Sprintf("node-%d-%d", newID, time.Now().UnixNano()))
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	cli, err := client.New(c.DirectAddrs())
+	if err != nil {
+		return nil, err
+	}
+	defer cli.Close()
+
+	var joinParts []string
+	for _, id := range c.NodeIDs {
+		joinParts = append(joinParts, c.Proxy.ProxyAddr(id))
+	}
+
+	np := &NodeProcess{
+		ID:        newID,
+		IP:        ip,
+		GRPCAddr:  grpcAddr,
+		HTTPAddr:  httpAddr,
+		ProxyAddr: proxyAddr,
+		DataDir:   dataDir,
+		LeaseRead: c.Lease,
+		joinArg:   strings.Join(joinParts, ","),
+		binPath:   c.BinPath,
+	}
+	if err := np.Start(); err != nil {
+		return nil, err
+	}
+
+	time.Sleep(400 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	err = cli.AddMember(ctx, newID, proxyAddr, false)
+	cancel()
+	if err != nil {
+		_ = np.Kill()
+		return nil, fmt.Errorf("AddMember(%d): %w", newID, err)
+	}
+	return np, nil
 }
 
 func (c *Cluster) AddAndRemoveNode(newID uint64) error {
@@ -484,12 +553,12 @@ func RunNemesis(ctx context.Context, c *Cluster, seed int64, interval time.Durat
 }
 
 type WorkloadConfig struct {
-	Clients     int
-	Keys        []string
-	Stale       bool
-	IncludeDel  bool
-	OpTimeout   time.Duration
-	Seed        int64
+	Clients    int
+	Keys       []string
+	Stale      bool
+	IncludeDel bool
+	OpTimeout  time.Duration
+	Seed       int64
 }
 
 type WorkloadResult struct {

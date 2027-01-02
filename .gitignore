@@ -27,3 +27,8 @@ jepsen/artifacts/
 # Docs and release build outputs
 docs/book/
 dist/
+
+# TLA+ / TLC scratch output
+spec/states/
+spec/*_TTrace_*
+spec/*.old
