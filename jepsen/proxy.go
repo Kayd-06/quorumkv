@@ -3,6 +3,7 @@ package jepsen
 import (
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"time"
@@ -14,8 +15,9 @@ type linkKey struct {
 }
 
 type linkPolicy struct {
-	drop  bool
-	delay time.Duration
+	drop   bool
+	delay  time.Duration
+	jitter time.Duration // uniform extra delay in [0, jitter)
 }
 
 type proxiedConn struct {
@@ -150,6 +152,19 @@ func (m *ProxyMesh) SetAllDelay(allNodes []uint64, delay time.Duration) {
 	}
 }
 
+// SetLinkDelay sets a one-way delay on the directed link from -> to, plus a
+// uniform random jitter in [0, jitter) sampled independently for every relayed chunk.
+func (m *ProxyMesh) SetLinkDelay(from, to uint64, delay, jitter time.Duration) {
+	key := linkKey{from: from, to: to}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if delay == 0 && jitter == 0 {
+		delete(m.policies, key)
+		return
+	}
+	m.policies[key] = linkPolicy{delay: delay, jitter: jitter}
+}
+
 func (m *ProxyMesh) policyFor(key linkKey) linkPolicy {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -230,8 +245,12 @@ func (m *ProxyMesh) relay(key linkKey, dst, src net.Conn) {
 				if pol.drop {
 					return
 				}
-				if pol.delay > 0 {
-					time.Sleep(pol.delay)
+				d := pol.delay
+				if pol.jitter > 0 {
+					d += time.Duration(rand.Int64N(int64(pol.jitter)))
+				}
+				if d > 0 {
+					time.Sleep(d)
 					if m.policyFor(key).drop {
 						return
 					}

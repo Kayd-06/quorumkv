@@ -107,6 +107,13 @@ func summarizeEntry(e raft.Entry) (string, string) {
 				return "normal", fmt.Sprintf("DEL %s", cmd.Key)
 			case kv.OpCAS:
 				return "normal", fmt.Sprintf("CAS %s", cmd.Key)
+			case kv.OpTxn:
+				if cmd.Txn != nil {
+					return "normal", fmt.Sprintf("TXN if=%d then=%d else=%d", len(cmd.Txn.Compare), len(cmd.Txn.Then), len(cmd.Txn.Else))
+				}
+				return "normal", "TXN"
+			case kv.OpCompact:
+				return "normal", fmt.Sprintf("COMPACT rev=%d", cmd.CompactRev)
 			}
 		}
 		return "normal", fmt.Sprintf("cmd(%dB)", len(e.Data))
@@ -193,14 +200,14 @@ func (s *Server) NodeState() NodeStateView {
 
 	entries, snapIdx, firstIdx := s.recentLogViews(st.CommitIndex)
 
-	opsTotal := s.reqPutTotal.Load() + s.reqGetTotal.Load() + s.reqDelTotal.Load() + s.reqCASTotal.Load() + s.reqScanTotal.Load()
+	opsTotal := s.reqPutTotal.Load() + s.reqGetTotal.Load() + s.reqDelTotal.Load() + s.reqCASTotal.Load() + s.reqScanTotal.Load() + s.reqTxnTotal.Load() + s.reqReadTxnTotal.Load() + s.reqCompactTotal.Load()
 	return NodeStateView{
 		NodeID:        uint64(s.cfg.ID),
 		Role:          st.Role.String(),
 		Term:          st.Term,
 		LeaderID:      uint64(st.Lead),
 		CommitIndex:   st.CommitIndex,
-		AppliedIndex:  st.CommitIndex,
+		AppliedIndex:  st.LastApplied,
 		LastIndex:     st.LastIndex,
 		Voters:        voters,
 		Learners:      learners,
@@ -221,8 +228,8 @@ func (s *Server) recentLogViews(commitIdx uint64) ([]LogEntryView, uint64, uint6
 		return []LogEntryView{}, 0, 0
 	}
 	var snapIdx uint64
-	if snap, err := s.walStore.Snapshot(); err == nil {
-		snapIdx = snap.Metadata.Index
+	if meta, err := s.walStore.SnapshotMetadata(); err == nil {
+		snapIdx = meta.Index
 	}
 	first, err1 := s.walStore.FirstIndex()
 	last, err2 := s.walStore.LastIndex()
@@ -255,6 +262,15 @@ func (s *Server) recentLogViews(commitIdx uint64) ([]LogEntryView, uint64, uint6
 		})
 	}
 	return out, snapIdx, first
+}
+
+// LocalKeys returns up to limit live key-value pairs from this node's local
+// state machine for observability UIs (such as --ui-addr).
+func (s *Server) LocalKeys(limit int) []kv.Item {
+	if s.kvStore == nil {
+		return nil
+	}
+	return s.kvStore.Scan("", "", "", limit)
 }
 
 // SubscribeEvents subscribes to real-time Raft events from this server.
@@ -303,6 +319,8 @@ func (s *Server) handleDebugRaftEvents(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.sseStopCh:
 			return
 		case <-s.stopCh:
 			return

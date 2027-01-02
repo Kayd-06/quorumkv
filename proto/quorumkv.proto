@@ -94,6 +94,11 @@ service KV {
   rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);
   rpc ListMembers(ListMembersRequest) returns (ListMembersResponse);
   rpc TransferLeader(TransferLeaderRequest) returns (TransferLeaderResponse);
+
+  // MVCC & multi-key transactions (PR C).
+  rpc Txn(TxnRequest) returns (TxnResponse);
+  rpc ReadTxn(ReadTxnRequest) returns (ReadTxnResponse);
+  rpc Compact(CompactRequest) returns (CompactResponse);
 }
 
 message LeaderHint {
@@ -112,12 +117,18 @@ message PutResponse {
   bool not_leader = 1;
   LeaderHint leader_hint = 2;
   bool duplicate = 3;
+  // MVCC revision assigned to this write (or the original revision on a
+  // duplicate retry).
+  uint64 revision = 4;
 }
 
 message GetRequest {
   string key = 1;
   // Opt-in stale/serializable read served directly from the local state machine.
   bool stale = 2;
+  // MVCC revision to read at (0 = latest). Historical reads are confirmed with
+  // ReadIndex unless stale is set.
+  uint64 revision = 3;
 }
 
 message GetResponse {
@@ -125,6 +136,11 @@ message GetResponse {
   bytes value = 2;
   bool not_leader = 3;
   LeaderHint leader_hint = 4;
+  // Revision at which the read was evaluated.
+  uint64 revision = 5;
+  uint64 create_revision = 6;
+  uint64 mod_revision = 7;
+  uint64 version = 8;
 }
 
 message DeleteRequest {
@@ -138,6 +154,7 @@ message DeleteResponse {
   bool not_leader = 2;
   LeaderHint leader_hint = 3;
   bool duplicate = 4;
+  uint64 revision = 5;
 }
 
 message CASRequest {
@@ -156,6 +173,7 @@ message CASResponse {
   bool not_leader = 4;
   LeaderHint leader_hint = 5;
   bool duplicate = 6;
+  uint64 revision = 7;
 }
 
 message ScanRequest {
@@ -164,17 +182,24 @@ message ScanRequest {
   string end_key = 3;
   uint32 limit = 4;
   bool stale = 5;
+  // MVCC revision to scan at (0 = latest).
+  uint64 revision = 6;
 }
 
 message KeyValue {
   string key = 1;
   bytes value = 2;
+  uint64 create_revision = 3;
+  uint64 mod_revision = 4;
+  uint64 version = 5;
 }
 
 message ScanResponse {
   repeated KeyValue items = 1;
   bool not_leader = 2;
   LeaderHint leader_hint = 3;
+  // Revision at which the scan was evaluated.
+  uint64 revision = 4;
 }
 
 message StatusRequest {}
@@ -253,4 +278,110 @@ message TransferLeaderRequest {
 message TransferLeaderResponse {
   bool not_leader = 1;
   LeaderHint leader_hint = 2;
+}
+
+// ---------------------------------------------------------------------------
+// MVCC transactions & compaction (PR C)
+// ---------------------------------------------------------------------------
+
+enum CompareTarget {
+  COMPARE_TARGET_VALUE = 0;
+  COMPARE_TARGET_VERSION = 1;
+  COMPARE_TARGET_CREATE_REVISION = 2;
+  COMPARE_TARGET_MOD_REVISION = 3;
+  COMPARE_TARGET_EXISTS = 4;
+}
+
+enum CompareOp {
+  COMPARE_OP_EQUAL = 0;
+  COMPARE_OP_NOT_EQUAL = 1;
+  COMPARE_OP_LESS = 2;
+  COMPARE_OP_GREATER = 3;
+}
+
+message Compare {
+  string key = 1;
+  CompareTarget target = 2;
+  CompareOp op = 3;
+  // Used for VERSION, CREATE_REVISION and MOD_REVISION targets.
+  uint64 int_value = 4;
+  // Used for the VALUE target.
+  bytes bytes_value = 5;
+  // Used for the EXISTS target.
+  bool exists = 6;
+}
+
+enum TxnOpType {
+  TXN_OP_GET = 0;
+  TXN_OP_RANGE = 1;
+  TXN_OP_PUT = 2;
+  TXN_OP_DELETE = 3;
+}
+
+message TxnOp {
+  TxnOpType type = 1;
+  string key = 2;
+  bytes value = 3;
+  string prefix = 4;
+  string start_key = 5;
+  string end_key = 6;
+  uint32 limit = 7;
+}
+
+// TxnRequest is an atomic etcd-style transaction replicated as one Raft entry.
+// Nested transactions are not supported.
+message TxnRequest {
+  repeated Compare compare = 1;
+  repeated TxnOp then_ops = 2;
+  repeated TxnOp else_ops = 3;
+  uint64 client_id = 4;
+  uint64 seq_num = 5;
+}
+
+message TxnOpResult {
+  TxnOpType type = 1;
+  string key = 2;
+  bool found = 3;
+  KeyValue kv = 4;
+  repeated KeyValue items = 5;
+  bool deleted = 6;
+}
+
+message TxnResponse {
+  bool succeeded = 1;
+  uint64 revision = 2;
+  repeated TxnOpResult responses = 3;
+  bool not_leader = 4;
+  LeaderHint leader_hint = 5;
+  bool duplicate = 6;
+}
+
+// ReadTxnRequest runs read-only ops atomically at one revision.
+// revision 0 reads the latest state (linearizable unless stale is set).
+message ReadTxnRequest {
+  uint64 revision = 1;
+  repeated TxnOp ops = 2;
+  bool stale = 3;
+}
+
+message ReadTxnResponse {
+  uint64 revision = 1;
+  repeated TxnOpResult responses = 2;
+  bool not_leader = 3;
+  LeaderHint leader_hint = 4;
+}
+
+message CompactRequest {
+  uint64 revision = 1;
+  uint64 client_id = 2;
+  uint64 seq_num = 3;
+}
+
+message CompactResponse {
+  bool compacted = 1;
+  uint64 compacted_revision = 2;
+  uint64 revision = 3;
+  bool not_leader = 4;
+  LeaderHint leader_hint = 5;
+  bool duplicate = 6;
 }
