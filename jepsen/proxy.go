@@ -59,13 +59,21 @@ func (m *ProxyMesh) RegisterNode(nodeID uint64, nodeIP, targetAddr string) (stri
 	proxyAddr := ln.Addr().String()
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = ln.Close()
+		return "", fmt.Errorf("proxy register node %d: mesh closed", nodeID)
+	}
+	if previous, ok := m.lns[nodeID]; ok {
+		_ = previous.Close()
+	}
 	m.ipToNode[nodeIP] = nodeID
 	m.targets[nodeID] = targetAddr
 	m.lns[nodeID] = ln
 	m.addrs[nodeID] = proxyAddr
+	m.wg.Add(1)
 	m.mu.Unlock()
 
-	m.wg.Add(1)
 	go m.acceptLoop(nodeID, ln)
 	return proxyAddr, nil
 }
