@@ -81,19 +81,11 @@ Measured with `go run ./bench -mvcc -csv bench/results_mvcc.csv` on `linux/amd64
 
 These are single runs on a shared machine, so small differences between nearby rows are not meaningful. A 2-key transaction is close to a plain put at low and moderate client counts. At 32 clients, the transaction workload is slower than plain puts, especially on 5 nodes. On 5 nodes, increasing a transaction from 2 to 8 puts lowers throughput. The 3-node 8-put row did not show that drop in this run.
 
-## Replication Pipelining (3-Node Writes, `fsync=true`)
+## Replication Pipelining Performance (`fsync=true`)
 
-Measured on the same host (`linux/amd64`, 8 CPUs, `go1.27.3`, local TCP loopback, `fsync=true`) before (`26fbe4c`) and after (`2a9fe08`) adding per-follower `Progress` states and optimistic pipelining:
+The same-binary comparison below, with pipelining OFF (`--max-inflight-msgs=1`) and ON (default), shows that pipelining improves throughput by **1.55x-1.88x** under WAN-like latency with 8-64 clients, including the 2-op transactions at 32 clients. On loopback LAN it is neutral to slightly slower (0.74x-1.01x). The likely reason is that on loopback, WAL `fsync` dominates the round trip; this explanation has not been profiled. See [Replication Pipelining OFF vs ON (Cluster Benchmarks)](#replication-pipelining-off-vs-on-cluster-benchmarks) for the full tables and commands.
 
-```bash
-go run ./bench -mvcc -csv bench/results_mvcc.csv
-```
-
-| Workload | Clients | Ops | Before (ops/s) | Before p50 / p99 | After (ops/s) | After p50 / p99 | Speedup |
-|---|---:|---:|---:|---|---:|---|---:|
-| 3-node put | 1 | 200 | 1,074 | 0.838 ms / 1.810 ms | 1,660 | 0.533 ms / 1.265 ms | 1.55x |
-| 3-node put | 8 | 640 | 4,360 | 1.778 ms / 2.970 ms | 7,467 | 0.977 ms / 1.902 ms | 1.71x |
-| 3-node put | 32 | 1,280 | 9,917 | 3.105 ms / 4.999 ms | 18,869 | 1.659 ms / 3.473 ms | 1.90x |
+Earlier single-run, cross-commit numbers previously shown here (`26fbe4c` vs `2a9fe08`) have been superseded by these repeated same-binary results.
 
 ### Raft Core Microbenchmarks
 
@@ -181,6 +173,6 @@ go run ./bench/pipelining_summary.go bench/results_pipelining_raw.csv bench/resu
 
 - **WAN-like latency is where pipelining pays off.** With 8-64 clients, ON reaches **1.60x-1.88x** the OFF throughput on both 3 and 5 nodes. Median p50 latency drops by roughly 35-50% (for example, 3-node, 64 clients: 190.5 ms OFF vs 95.9 ms ON). The 2-op transaction workload at 32 clients shows the same pattern: 1.75x on 3 nodes and 1.55x on 5 nodes.
 - **A single client gains little** (1.09x on 3 nodes, 1.12x on 5 nodes over the WAN). A client that waits for each write to commit before sending the next one rarely has a second batch ready to pipeline.
-- **On the LAN, pipelining did not help, and ON measured modestly slower.** The ON/OFF throughput ratio was 0.88x-1.01x on 3 nodes and 0.74x-0.88x on 5 nodes. With one slow follower the picture is similar (0.78x-1.02x), except for 3 nodes with 64 clients, where ON reached 1.23x but the spreads are wide. On loopback the round trip is far shorter than a WAL fsync, so waiting for one acknowledgement costs little. Pipelining then mostly adds per-message bookkeeping and smaller, more frequent `AppendEntries` batches. These LAN gaps are larger than the run-to-run spread in several rows, so they are probably real on this host, but they have not been profiled.
+- **On the LAN, pipelining did not help, and ON measured modestly slower.** The ON/OFF throughput ratio was 0.88x-1.01x on 3 nodes and 0.74x-0.88x on 5 nodes. With one slow follower the picture is similar (0.78x-1.02x), except for 3 nodes with 64 clients, where ON reached 1.23x but the spreads are wide. On loopback LAN, pipelining is therefore neutral to slightly slower. The likely reason is that WAL `fsync` dominates the round trip, so waiting for one acknowledgement costs little. This explanation has not been profiled. These LAN gaps are larger than the run-to-run spread in several rows, so they are probably real on this host.
 - **One slow follower does not stall commits.** Both modes stay at LAN-like latencies (p50 of about 1-4 ms), because a commit only needs the leader plus the healthy followers.
 - **Why pipelining helps most under latency:** without pipelining, the leader sends one `AppendEntries` to a follower and waits for its acknowledgement before sending the next. Each follower link therefore carries about one batch per round trip, and under WAN latency that round trip is tens to hundreds of milliseconds. With pipelining, the leader keeps sending later batches while earlier ones are still in flight, up to the inflight window. Concurrent clients supply those batches, which is why the gain grows with client count and with link latency.
