@@ -192,7 +192,15 @@ func main() {
 	csvOut := flag.String("csv", "", "optional path to write CSV results")
 	syncWAL := flag.Bool("sync", true, "enable WAL fsync")
 	mvcc := flag.Bool("mvcc", false, "run MVCC transaction, historical-read, and compaction benchmarks")
+	pipelining := flag.Bool("pipelining", false, "compare replication pipelining OFF vs ON across LAN, slow-follower, and WAN scenarios")
+	pipeRepeats := flag.Int("repeats", 3, "pipelining benchmark: repeats per configuration")
+	pipeOps := flag.Int("ops-per-client", 100, "pipelining benchmark: operations per client per run")
+	pipeOnly := flag.String("only", "", "pipelining benchmark: only run configs whose scenario/nodes/workload/clients contains this substring")
 	flag.Parse()
+	if *pipelining {
+		runPipeliningMain(*csvOut, *pipeRepeats, *pipeOps, *pipeOnly)
+		return
+	}
 	if *mvcc {
 		runMVCCMain(*csvOut, *syncWAL)
 		return
