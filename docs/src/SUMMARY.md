@@ -9,4 +9,5 @@
   - [TLA+ Formal Specification](tla-spec.md)
 - [Benchmarks](benchmarks.md)
 - [Operations Guide](ops-guide.md)
+- [Transactions and MVCC Revisions](transactions.md)
 - [API Reference](api-reference.md)

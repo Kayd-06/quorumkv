@@ -202,6 +202,14 @@ type GetOption func(*readOpts)
 
 type readOpts struct {
 	stale bool
+	rev   uint64
+}
+
+// WithRevision reads the keyspace as of MVCC revision rev (0 = latest).
+// A revision below the compaction floor fails with an error matching
+// ErrCompacted; a revision above the current revision fails with ErrFutureRevision.
+func WithRevision(rev uint64) GetOption {
+	return func(o *readOpts) { o.rev = rev }
 }
 
 // WithStale opts into a serializable/stale read served directly from any node's
@@ -223,8 +231,11 @@ func (c *Client) Get(ctx context.Context, key string, opts ...GetOption) ([]byte
 			return nil, false, err
 		}
 		rpcCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		resp, err := cl.Get(rpcCtx, &pb.GetRequest{Key: key, Stale: ro.stale})
+		resp, err := cl.Get(rpcCtx, &pb.GetRequest{Key: key, Stale: ro.stale, Revision: ro.rev})
 		cancel()
+		if err != nil && isTerminalRPCError(err) {
+			return nil, false, mapRPCError(err)
+		}
 		if err == nil && !resp.NotLeader {
 			if !ro.stale {
 				c.setLeader(addr)
@@ -350,8 +361,12 @@ func (c *Client) Scan(ctx context.Context, prefix, startKey, endKey string, limi
 			EndKey:   endKey,
 			Limit:    uint32(max(0, limit)),
 			Stale:    ro.stale,
+			Revision: ro.rev,
 		})
 		cancel()
+		if err != nil && isTerminalRPCError(err) {
+			return nil, mapRPCError(err)
+		}
 		if err == nil && !resp.NotLeader {
 			if !ro.stale {
 				c.setLeader(addr)
@@ -404,7 +419,6 @@ func (c *Client) Status(ctx context.Context, targetAddr string) (*pb.StatusRespo
 	}
 	return nil, fmt.Errorf("client: status failed: %w", lastErr)
 }
-
 
 // AddMember adds a node to the cluster. When learner is true, it is added as a
 // non-voting learner only; when false, the leader adds it as a learner, waits

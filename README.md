@@ -77,6 +77,22 @@ ENDPOINTS="127.0.0.1:9081,127.0.0.1:9082,127.0.0.1:9083"
 ./bin/qkvctl --endpoints "$ENDPOINTS" cas greeting "hello world" "hello raft"
 ./bin/qkvctl --endpoints "$ENDPOINTS" scan --prefix greet --limit 10
 ./bin/qkvctl --endpoints "$ENDPOINTS" del greeting
+./bin/qkvctl --endpoints "$ENDPOINTS" get --rev 2 greeting
+./bin/qkvctl --endpoints "$ENDPOINTS" scan --prefix greet --rev 2
+./bin/qkvctl --endpoints "$ENDPOINTS" compact 4
+
+# Transaction syntax is read from stdin.
+./bin/qkvctl --endpoints "$ENDPOINTS" txn <<'EOF'
+compares:
+value("acct:a") = "100"
+
+success requests:
+put acct:a 70
+put acct:b 80
+
+failure requests:
+get acct:a
+EOF
 ```
 
 ### Using `curl` (HTTP/JSON Gateway)
@@ -162,6 +178,13 @@ curl -X DELETE http://127.0.0.1:8081/v1/members/1
 - `KV.RemoveMember(RemoveMemberRequest{node_id}) -> RemoveMemberResponse{not_leader, leader_hint}`
 - `KV.ListMembers(ListMembersRequest{}) -> ListMembersResponse{members, leader_id, term}`
 - `KV.TransferLeader(TransferLeaderRequest{target_id}) -> TransferLeaderResponse{not_leader, leader_hint}`
+- `KV.Txn(TxnRequest{compare, then_ops, else_ops, client_id, seq_num}) -> TxnResponse{succeeded, revision, responses, duplicate}`
+- `KV.ReadTxn(ReadTxnRequest{revision, ops, stale}) -> ReadTxnResponse{revision, responses}`
+- `KV.Compact(CompactRequest{revision, client_id, seq_num}) -> CompactResponse{compacted, compacted_revision, revision, duplicate}`
+
+`Get` and `Scan` accept `revision` (0 = latest) and return MVCC metadata.
+`Put`, `Delete`, and `CompareAndSwap` responses include the assigned `revision`.
+A compacted or future revision returns gRPC `OutOfRange`.
 
 ### HTTP/JSON Gateway
 
@@ -169,7 +192,9 @@ curl -X DELETE http://127.0.0.1:8081/v1/members/1
 - `GET /v1/kv/{key}[?stale=true]`
 - `DELETE /v1/kv/{key}[?client_id=0&seq_num=0]`
 - `POST /v1/cas/{key}` — body `{"expected":"...","expected_exists":true,"new_value":"...","client_id":0,"seq_num":0}`
-- `GET /v1/scan?prefix=...&start=...&end=...&limit=...&stale=false`
+- `GET /v1/scan?prefix=...&start=...&end=...&limit=...&stale=false&rev=N`
+- `GET /v1/kv/{key}?rev=N`
+- `POST /v1/txn`, `POST /v1/readtxn`, `POST /v1/compact`
 - `GET /v1/members`, `POST /v1/members`, `POST /v1/members/{id}/promote`, `DELETE /v1/members/{id}`, `POST /v1/leader/transfer`
 - `GET /v1/status`, `GET /healthz`, `GET /readyz`, `GET /metrics`
 
