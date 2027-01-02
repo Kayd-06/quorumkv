@@ -24,11 +24,13 @@ import (
 )
 
 type demoBackend struct {
-	cluster *jepsen.Cluster
-	mu      sync.RWMutex
-	killed  map[uint64]bool
-	cuts    map[string]ui.LinkPair
-	node6   *jepsen.NodeProcess
+	cluster     *jepsen.Cluster
+	mu          sync.RWMutex
+	killed      map[uint64]bool
+	cuts        map[string]ui.LinkPair
+	node6       *jepsen.NodeProcess
+	node6Cancel context.CancelFunc
+	adding6     bool
 
 	subsMu sync.RWMutex
 	subs   map[chan server.RaftEvent]struct{}
@@ -78,9 +80,20 @@ func (b *demoBackend) broadcast(ev server.RaftEvent) {
 }
 
 func (b *demoBackend) followNodeSSE(id uint64, httpAddr string) {
+	b.followNodeSSEContext(context.Background(), id, httpAddr)
+}
+
+func (b *demoBackend) followNodeSSEContext(ctx context.Context, id uint64, httpAddr string) {
 	url := "http://" + httpAddr + "/debug/raft-events"
 	for {
-		resp, err := http.Get(url)
+		if ctx.Err() != nil {
+			return
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return
+		}
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			time.Sleep(400 * time.Millisecond)
 			continue
@@ -204,8 +217,20 @@ func pairKey(a, b uint64) string {
 	return fmt.Sprintf("%d-%d", a, b)
 }
 
+func (b *demoBackend) nodeProcess(id uint64) (*jepsen.NodeProcess, bool) {
+	if np, ok := b.cluster.Nodes[id]; ok {
+		return np, true
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if id == 6 && b.node6 != nil {
+		return b.node6, true
+	}
+	return nil, false
+}
+
 func (b *demoBackend) KillNode(id uint64) error {
-	np, ok := b.cluster.Nodes[id]
+	np, ok := b.nodeProcess(id)
 	if !ok {
 		return fmt.Errorf("unknown node %d", id)
 	}
@@ -223,7 +248,7 @@ func (b *demoBackend) KillNode(id uint64) error {
 }
 
 func (b *demoBackend) RestartNode(id uint64) error {
-	np, ok := b.cluster.Nodes[id]
+	np, ok := b.nodeProcess(id)
 	if !ok {
 		return fmt.Errorf("unknown node %d", id)
 	}
@@ -299,7 +324,13 @@ func (b *demoBackend) IsolateLeader() error {
 		return fmt.Errorf("no leader currently elected")
 	}
 	_ = b.HealAll()
-	for _, id := range b.cluster.NodeIDs {
+	b.mu.RLock()
+	allIDs := append([]uint64(nil), b.cluster.NodeIDs...)
+	if b.node6 != nil {
+		allIDs = append(allIDs, 6)
+	}
+	b.mu.RUnlock()
+	for _, id := range allIDs {
 		if id != leader {
 			_ = b.SetLinkCut(leader, id, true)
 		}
@@ -353,21 +384,39 @@ func (b *demoBackend) AddMember(id uint64) error {
 		return fmt.Errorf("demo supports adding node 6")
 	}
 	b.mu.Lock()
-	if b.node6 != nil {
+	if b.node6 != nil || b.adding6 {
 		b.mu.Unlock()
-		return fmt.Errorf("node 6 already exists")
+		return fmt.Errorf("node 6 already exists or is joining")
 	}
+	b.adding6 = true
 	b.mu.Unlock()
 
-	go func() {
-		if err := b.cluster.AddAndRemoveNode(6); err != nil {
-			b.broadcast(server.RaftEvent{TimeMs: time.Now().UnixMilli(), Kind: "fault", Detail: "membership err: " + err.Error()})
-		}
-	}()
 	b.broadcast(server.RaftEvent{
 		TimeMs: time.Now().UnixMilli(), Kind: "fault", From: 6,
 		Detail: "MEMBERSHIP joining node 6 (learner -> voter)",
 	})
+
+	go func() {
+		np, err := b.cluster.AddNode(6)
+		b.mu.Lock()
+		b.adding6 = false
+		if err != nil {
+			b.mu.Unlock()
+			b.broadcast(server.RaftEvent{TimeMs: time.Now().UnixMilli(), Kind: "fault", Detail: "membership err: " + err.Error()})
+			return
+		}
+		sseCtx, cancel := context.WithCancel(context.Background())
+		b.node6 = np
+		b.node6Cancel = cancel
+		delete(b.killed, 6)
+		b.mu.Unlock()
+
+		go b.followNodeSSEContext(sseCtx, 6, np.HTTPAddr)
+		b.broadcast(server.RaftEvent{
+			TimeMs: time.Now().UnixMilli(), Kind: "fault", From: 6,
+			Detail: "MEMBERSHIP node 6 promoted to voter",
+		})
+	}()
 	return nil
 }
 
@@ -379,7 +428,29 @@ func (b *demoBackend) RemoveMember(id uint64) error {
 	defer cli.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return cli.RemoveMember(ctx, id)
+	if err := cli.RemoveMember(ctx, id); err != nil {
+		return err
+	}
+	if id == 6 {
+		b.mu.Lock()
+		np := b.node6
+		sseCancel := b.node6Cancel
+		b.node6 = nil
+		b.node6Cancel = nil
+		delete(b.killed, 6)
+		b.mu.Unlock()
+		if sseCancel != nil {
+			sseCancel()
+		}
+		if np != nil {
+			_ = np.Kill()
+		}
+		b.broadcast(server.RaftEvent{
+			TimeMs: time.Now().UnixMilli(), Kind: "fault", From: 6,
+			Detail: "MEMBERSHIP removed node 6",
+		})
+	}
+	return nil
 }
 
 func main() {
@@ -410,7 +481,7 @@ func main() {
 
 	backend := newDemoBackend(cluster)
 	if *seedData {
-		_ = backend.PutKey("cluster", "quorumkv-v0.1.0")
+		_ = backend.PutKey("cluster", "quorumkv-v0.2.0")
 		_ = backend.PutKey("consensus", "raft-readindex")
 		_ = backend.PutKey("nodes", "5")
 	}

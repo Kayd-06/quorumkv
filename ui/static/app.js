@@ -55,6 +55,15 @@ function leaderHasQuorum(nd, nodes, cutSet) {
 }
 
 function classifyLeaders(nodes, cutSet) {
+  // Single-node observability mode (--ui-addr): only the local node is visible,
+  // so we cannot inspect peer liveness or links — trust this node's own Raft view.
+  if (nodes.length === 1) {
+    const nd = nodes[0];
+    if (nd && nd.alive && nd.role === "Leader") {
+      return { active: nd, stale: new Set(), leaders: [nd] };
+    }
+    return { active: null, stale: new Set(), leaders: [] };
+  }
   const leaders = nodes.filter((n) => n.alive && n.role === "Leader");
   const withQuorum = leaders
     .filter((n) => leaderHasQuorum(n, nodes, cutSet))
@@ -1219,6 +1228,10 @@ function parseSummary(e) {
   if (m) return { op: "DEL", key: m[1], val: "" };
   m = /^CAS (\S+)$/.exec(sum);
   if (m) return { op: "CAS", key: m[1], val: "" };
+  m = /^TXN\b\s*(.*)$/.exec(sum);
+  if (m) return { op: "TXN", key: "", val: m[1] || "atomic txn" };
+  m = /^COMPACT\b\s*(.*)$/.exec(sum);
+  if (m) return { op: "COMPACT", key: "", val: m[1] };
   if (e.type === "noop" || sum === "leader_noop") return { op: "NOOP", key: "", val: "leader no-op" };
   if (e.type === "conf") return { op: "CONF", key: "", val: "membership change" };
   return { op: "CMD", key: "", val: sum };
@@ -1307,7 +1320,9 @@ function applyClusterSnapshot(snap) {
   const lv = classifyLeaders(nodes, state.cutSet);
   state.staleLeaders = lv.stale;
   state.leaderView = lv;
-  const leaderId = lv.active ? lv.active.id : 0;
+  const leaderId = lv.active
+    ? lv.active.id
+    : (nodes.length === 1 && nodes[0].alive && nodes[0].leader_id ? nodes[0].leader_id : 0);
   // The pill term is the term of the leader that holds quorum (falls back to the
   // highest live term while an election is in flight).
   const pillTerm = lv.active ? lv.active.term : maxTerm;

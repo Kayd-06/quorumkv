@@ -21,6 +21,9 @@ type Config struct {
 	ElectionTick           int
 	HeartbeatTick          int
 	MaxEntriesPerMsg       int
+	MaxSizePerMsg          uint64
+	MaxInflightMsgs        int
+	MaxInflightBytes       uint64
 	PreVote                bool
 	DropRate               float64 // Probability [0,1] of dropping any sent message
 	DuplicateRate          float64 // Probability [0,1] of duplicating a sent message
@@ -237,6 +240,9 @@ func (c *Cluster) newRawNode(id raft.NodeID, st raft.Storage) (*raft.RawNode, er
 		ElectionTick:     c.cfg.ElectionTick,
 		HeartbeatTick:    c.cfg.HeartbeatTick,
 		MaxEntriesPerMsg: c.cfg.MaxEntriesPerMsg,
+		MaxSizePerMsg:    c.cfg.MaxSizePerMsg,
+		MaxInflightMsgs:  c.cfg.MaxInflightMsgs,
+		MaxInflightBytes: c.cfg.MaxInflightBytes,
 		PreVote:          c.cfg.PreVote,
 		Storage:          st,
 		Rand:             nodeRng,
