@@ -16,6 +16,7 @@ quorumkv follows a clean layered architecture where the Raft state machine is co
 
 ## KV State Machine & Server (`kv/`, `server/`)
 
-- **Commands**: `Put`, `Delete`, `CompareAndSwap` encoded with `(ClientID, SeqNum)` for exactly-once application across leader failover and client retries.
+- **MVCC Keyspace (`kv/`)**: Monotonic global revision counter (`Revision()`) and per-key version histories (`CreateRev`, `ModRev`, `Version`, `Tombstone`) supporting O(1) latest reads and O(log H) historical reads (`GetAt`, `ScanAt`). Snapshots use the versioned `QKV2` format (with automatic migration from legacy `QKV1` snapshots), and replicated `OpCompact` bounds historical versions independently of Raft WAL compaction.
+- **Commands**: `Put`, `Delete`, `CompareAndSwap`, and `Compact` encoded with `(ClientID, SeqNum)` for exactly-once application across leader failover and client retries.
 - **Reads**: Default **ReadIndex** (heartbeat quorum confirmation, zero log writes), optional **LeaderLease** (`--lease-read`), and opt-in **Stale** follower reads (`WithStale()`).
 - **Observability**: Real-time `/debug/raft-state` and `/debug/raft-events` (SSE) endpoints power the embedded 3D visualizer without polling hacks or synthetic animations.

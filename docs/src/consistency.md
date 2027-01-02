@@ -26,5 +26,6 @@ quorumkv provides three explicit read consistency modes so operators can choose 
 
 ## Write Semantics
 
-- All mutations (`Put`, `Delete`, `CompareAndSwap`) go through Raft consensus with WAL `fsync=true` by default.
+- All mutations (`Put`, `Delete`, `CompareAndSwap`) go through Raft consensus with WAL `fsync=true` by default and advance the global MVCC revision by 1 when they modify state (no-op deletes and failed CAS do not advance the revision).
+- Historical reads (`GetAt`, `ScanAt`) observe an immutable snapshot of the keyspace at any revision in `[CompactedRevision(), Revision()]`, returning `ErrCompacted` below the compaction floor and `ErrFutureRevision` above the current revision.
 - Client sessions (`ClientID`, `SeqNum`) guarantee **exactly-once** application across leader crashes and client retries.
