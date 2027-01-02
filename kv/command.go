@@ -14,6 +14,7 @@ const (
 	OpDelete  OpType = 2
 	OpCAS     OpType = 3
 	OpCompact OpType = 4
+	OpTxn     OpType = 5
 )
 
 // Command is a deterministic state-machine mutation replicated in the Raft log.
@@ -26,6 +27,7 @@ type Command struct {
 	ExpectedExists bool
 	ExpectedValue  []byte
 	CompactRev     uint64
+	Txn            *Txn
 }
 
 // Result is the deterministic outcome of applying a Command.
@@ -39,6 +41,7 @@ type Result struct {
 	Revision      uint64
 	Compacted     bool
 	CompactedRev  uint64
+	Txn           *TxnResult
 }
 
 // Clone returns a deep copy of Result.
@@ -47,6 +50,9 @@ func (r Result) Clone() Result {
 	if r.CurrentValue != nil {
 		cp.CurrentValue = make([]byte, len(r.CurrentValue))
 		copy(cp.CurrentValue, r.CurrentValue)
+	}
+	if r.Txn != nil {
+		cp.Txn = r.Txn.Clone()
 	}
 	return cp
 }
@@ -117,6 +123,8 @@ func EncodeCommand(cmd Command) []byte {
 	off += expLen
 	if cmd.Op == OpCompact {
 		binary.BigEndian.PutUint64(buf[off:off+8], cmd.CompactRev)
+	} else if cmd.Op == OpTxn {
+		buf = encodeTxn(buf, cmd.Txn)
 	}
 	return buf
 }
@@ -132,7 +140,7 @@ func DecodeCommand(buf []byte) (Command, error) {
 		SeqNum:         binary.BigEndian.Uint64(buf[9:17]),
 		ExpectedExists: buf[17] != 0,
 	}
-	if cmd.Op != OpPut && cmd.Op != OpDelete && cmd.Op != OpCAS && cmd.Op != OpCompact {
+	if cmd.Op != OpPut && cmd.Op != OpDelete && cmd.Op != OpCAS && cmd.Op != OpCompact && cmd.Op != OpTxn {
 		return Command{}, fmt.Errorf("%w: unknown op %d", ErrInvalidCommand, cmd.Op)
 	}
 	off := 18
@@ -175,6 +183,12 @@ func DecodeCommand(buf []byte) (Command, error) {
 		}
 		cmd.CompactRev = binary.BigEndian.Uint64(buf[off : off+8])
 		off += 8
+	} else if cmd.Op == OpTxn {
+		var err error
+		cmd.Txn, off, err = decodeTxn(buf, off)
+		if err != nil {
+			return Command{}, err
+		}
 	}
 	if off != len(buf) {
 		return Command{}, fmt.Errorf("%w: trailing bytes (%d)", ErrInvalidCommand, len(buf)-off)

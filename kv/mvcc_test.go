@@ -214,8 +214,8 @@ func TestMVCCSnapshotV2AndV1Migration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(snap1[:4], snapMagicV2[:]) {
-		t.Fatalf("expected QKV2 magic, got %q", snap1[:4])
+	if !bytes.Equal(snap1[:4], snapMagicV3[:]) {
+		t.Fatalf("expected QKV3 magic, got %q", snap1[:4])
 	}
 
 	s2 := NewStore()

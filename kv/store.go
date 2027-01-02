@@ -14,6 +14,7 @@ import (
 var (
 	snapMagicV1       = [4]byte{'Q', 'K', 'V', '1'}
 	snapMagicV2       = [4]byte{'Q', 'K', 'V', '2'}
+	snapMagicV3       = [4]byte{'Q', 'K', 'V', '3'}
 	ErrBadSnapshot    = errors.New("kv: corrupt state machine snapshot")
 	ErrCompacted      = errors.New("kv: requested revision has been compacted")
 	ErrFutureRevision = errors.New("kv: requested revision is in the future")
@@ -283,6 +284,11 @@ func (s *Store) Apply(cmd Command) Result {
 		}
 		res.Revision = s.rev
 		res.CompactedRev = s.compactedRev
+
+	case OpTxn:
+		tr := s.applyTxnLocked(cmd.Txn)
+		res.Txn = tr
+		res.Revision = tr.Revision
 	}
 
 	if cmd.ClientID != 0 {
@@ -379,6 +385,12 @@ func (s *Store) ScanAt(prefix, startKey, endKey string, limit int, rev uint64) (
 		}
 	}
 
+	return s.scanAtLocked(prefix, startKey, endKey, limit, target), target, nil
+}
+
+// scanAtLocked performs a sorted range/prefix scan at target revision.
+// Caller must hold s.mu.RLock() or s.mu.Lock().
+func (s *Store) scanAtLocked(prefix, startKey, endKey string, limit int, target uint64) []Item {
 	type matched struct {
 		key string
 		kv  KeyVersion
@@ -419,7 +431,7 @@ func (s *Store) ScanAt(prefix, startKey, endKey string, limit int, rev uint64) (
 			Version:   m.kv.Version,
 		}
 	}
-	return items, target, nil
+	return items
 }
 
 // Snapshot serializes the MVCC keyspace (global revision, compacted revision,
@@ -442,7 +454,7 @@ func (s *Store) Snapshot() ([]byte, error) {
 	slices.Sort(clientIDs)
 
 	var buf []byte
-	buf = append(buf, snapMagicV2[:]...)
+	buf = append(buf, snapMagicV3[:]...)
 
 	var u32 [4]byte
 	var u64 [8]byte
@@ -504,6 +516,9 @@ func (s *Store) Snapshot() ([]byte, error) {
 		if se.Result.Compacted {
 			flags |= 1 << 3
 		}
+		if se.Result.Txn != nil {
+			flags |= 1 << 4
+		}
 		buf = append(buf, flags)
 		binary.BigEndian.PutUint64(u64[:], se.Result.Revision)
 		buf = append(buf, u64[:]...)
@@ -512,6 +527,9 @@ func (s *Store) Snapshot() ([]byte, error) {
 		binary.BigEndian.PutUint32(u32[:], uint32(len(se.Result.CurrentValue)))
 		buf = append(buf, u32[:]...)
 		buf = append(buf, se.Result.CurrentValue...)
+		if se.Result.Txn != nil {
+			buf = encodeTxnResult(buf, se.Result.Txn)
+		}
 	}
 
 	return buf, nil
@@ -525,8 +543,10 @@ func (s *Store) Restore(raw []byte) error {
 	}
 	magic := [4]byte{raw[0], raw[1], raw[2], raw[3]}
 	switch magic {
+	case snapMagicV3:
+		return s.restoreV2OrV3(raw, true)
 	case snapMagicV2:
-		return s.restoreV2(raw)
+		return s.restoreV2OrV3(raw, false)
 	case snapMagicV1:
 		return s.restoreV1(raw)
 	default:
@@ -534,7 +554,7 @@ func (s *Store) Restore(raw []byte) error {
 	}
 }
 
-func (s *Store) restoreV2(raw []byte) error {
+func (s *Store) restoreV2OrV3(raw []byte, isV3 bool) error {
 	off := 4
 	readU32 := func() (uint32, error) {
 		if off+4 > len(raw) {
@@ -679,6 +699,13 @@ func (s *Store) restoreV2(raw []byte) error {
 		if err != nil {
 			return err
 		}
+		var txnRes *TxnResult
+		if isV3 && flags&(1<<4) != 0 {
+			txnRes, off, err = decodeTxnResult(raw, off)
+			if err != nil {
+				return err
+			}
+		}
 		newSess[cid] = sessionEntry{
 			LastSeq: seq,
 			Result: Result{
@@ -689,6 +716,7 @@ func (s *Store) restoreV2(raw []byte) error {
 				Revision:      resRev,
 				CompactedRev:  resCompRev,
 				CurrentValue:  curVal,
+				Txn:           txnRes,
 			},
 		}
 	}
