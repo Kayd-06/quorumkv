@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -97,6 +98,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(&b, "quorumkv_kv_requests_total{op=\"delete\"} %d\n", s.reqDelTotal.Load())
 	fmt.Fprintf(&b, "quorumkv_kv_requests_total{op=\"cas\"} %d\n", s.reqCASTotal.Load())
 	fmt.Fprintf(&b, "quorumkv_kv_requests_total{op=\"scan\"} %d\n", s.reqScanTotal.Load())
+	fmt.Fprintf(&b, "quorumkv_kv_requests_total{op=\"txn\"} %d\n", s.reqTxnTotal.Load())
+	fmt.Fprintf(&b, "quorumkv_kv_requests_total{op=\"read_txn\"} %d\n", s.reqReadTxnTotal.Load())
+	fmt.Fprintf(&b, "quorumkv_kv_requests_total{op=\"compact\"} %d\n", s.reqCompactTotal.Load())
 	fmt.Fprintf(&b, "# HELP quorumkv_kv_reads_total Total reads by consistency mode.\n# TYPE quorumkv_kv_reads_total counter\n")
 	fmt.Fprintf(&b, "quorumkv_kv_reads_total{mode=\"read_index\"} %d\n", s.reqReadIdx.Load())
 	fmt.Fprintf(&b, "quorumkv_kv_reads_total{mode=\"leader_lease\"} %d\n", s.reqLeaseRead.Load())
@@ -156,9 +160,14 @@ func (s *Server) handleHTTPKV(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case http.MethodPut:
-		body, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+		const maxHTTPBody = 4 * 1024 * 1024
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxHTTPBody+1))
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if len(body) > maxHTTPBody {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body exceeds 4 MiB limit"})
 			return
 		}
 		var payload struct {
@@ -268,12 +277,20 @@ func (s *Server) handleHTTPScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
+	var limit uint32
+	if rawLimit := q.Get("limit"); rawLimit != "" {
+		parsed, err := strconv.ParseUint(rawLimit, 10, 32)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid limit"})
+			return
+		}
+		limit = uint32(parsed)
+	}
 	req := &pb.ScanRequest{
 		Prefix:   q.Get("prefix"),
 		StartKey: q.Get("start"),
 		EndKey:   q.Get("end"),
-		Limit:    uint32(max(0, limit)),
+		Limit:    limit,
 		Stale:    q.Get("stale") == "true",
 	}
 	rev, ok := parseRevQuery(w, r)
@@ -318,7 +335,7 @@ func (s *Server) handleHTTPMembers(w http.ResponseWriter, r *http.Request) {
 			Addr    string `json:"addr"`
 			Learner bool   `json:"learner"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
@@ -408,7 +425,10 @@ func (s *Server) handleHTTPLeaderTransfer(w http.ResponseWriter, r *http.Request
 	var body struct {
 		TargetID uint64 `json:"target_id"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	req := &pb.TransferLeaderRequest{TargetId: body.TargetID}
 	resp, err := s.TransferLeader(r.Context(), req)
 	if err == nil && resp.NotLeader && resp.LeaderHint != nil && resp.LeaderHint.LeaderAddr != "" {

@@ -83,7 +83,13 @@ func (c *Client) getClient(addr string) (pb.KVClient, error) {
 	if cl, ok := c.clients[addr]; ok {
 		return cl, nil
 	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallSendMsgSize(64*1024*1024),
+			grpc.MaxCallRecvMsgSize(64*1024*1024),
+		),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -189,6 +195,9 @@ func (c *Client) Put(ctx context.Context, key string, value []byte) error {
 			SeqNum:   seq,
 		})
 		cancel()
+		if err != nil && isTerminalRPCError(err) {
+			return mapRPCError(err)
+		}
 		if err == nil && !resp.NotLeader {
 			c.setLeader(addr)
 			return nil
@@ -290,6 +299,9 @@ func (c *Client) Delete(ctx context.Context, key string) (bool, error) {
 			SeqNum:   seq,
 		})
 		cancel()
+		if err != nil && isTerminalRPCError(err) {
+			return false, mapRPCError(err)
+		}
 		if err == nil && !resp.NotLeader {
 			c.setLeader(addr)
 			return resp.Deleted, nil
@@ -342,6 +354,9 @@ func (c *Client) CompareAndSwap(ctx context.Context, key string, expectedExists 
 			SeqNum:         seq,
 		})
 		cancel()
+		if err != nil && isTerminalRPCError(err) {
+			return CASResult{}, mapRPCError(err)
+		}
 		if isOverloadedErr(err) {
 			if berr := sleepBackoff(ctx, attempt); berr != nil {
 				return CASResult{}, err

@@ -39,6 +39,12 @@ type Storage interface {
 	Compact(compactIndex uint64) error
 }
 
+// SnapshotMetaStorage is an optional interface that Storage implementations may
+// implement to return snapshot metadata without copying the snapshot payload.
+type SnapshotMetaStorage interface {
+	SnapshotMetadata() (SnapshotMetadata, error)
+}
+
 // MemoryStorage is an in-memory Storage implementation suitable for unit tests
 // and deterministic simulation. It is safe for concurrent use.
 type MemoryStorage struct {
@@ -210,6 +216,17 @@ func (ms *MemoryStorage) Snapshot() (Snapshot, error) {
 	ms.mu.RLock()
 	defer ms.mu.RUnlock()
 	return ms.snapshot.Clone(), nil
+}
+
+// SnapshotMetadata implements SnapshotMetaStorage without copying snapshot Data.
+func (ms *MemoryStorage) SnapshotMetadata() (SnapshotMetadata, error) {
+	ms.mu.RLock()
+	defer ms.mu.RUnlock()
+	return SnapshotMetadata{
+		Index:     ms.snapshot.Metadata.Index,
+		Term:      ms.snapshot.Metadata.Term,
+		ConfState: ms.snapshot.Metadata.ConfState.Clone(),
+	}, nil
 }
 
 // SaveSnapshot implements Storage.

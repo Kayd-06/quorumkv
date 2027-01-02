@@ -199,6 +199,7 @@ func txnResultsToProto(rs []kv.TxnOpResult) []*pb.TxnOpResult {
 
 // Txn proposes an atomic etcd-style transaction as a single Raft entry.
 func (s *Server) Txn(ctx context.Context, req *pb.TxnRequest) (*pb.TxnResponse, error) {
+	s.reqTxnTotal.Add(1)
 	txn, err := txnFromProto(req)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -230,6 +231,7 @@ func (s *Server) Txn(ctx context.Context, req *pb.TxnRequest) (*pb.TxnResponse, 
 // A historical revision is served after the same confirmation, so it never
 // observes a revision newer than the committed state confirmed by ReadIndex.
 func (s *Server) ReadTxn(ctx context.Context, req *pb.ReadTxnRequest) (*pb.ReadTxnResponse, error) {
+	s.reqReadTxnTotal.Add(1)
 	ops, err := txnOpsFromProto(req.Ops, false)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -252,6 +254,7 @@ func (s *Server) ReadTxn(ctx context.Context, req *pb.ReadTxnRequest) (*pb.ReadT
 
 // Compact proposes a replicated MVCC compaction up to revision.
 func (s *Server) Compact(ctx context.Context, req *pb.CompactRequest) (*pb.CompactResponse, error) {
+	s.reqCompactTotal.Add(1)
 	if req.Revision == 0 {
 		return nil, status.Error(codes.InvalidArgument, "compact revision must be > 0")
 	}

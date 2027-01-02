@@ -112,6 +112,24 @@ func (l *raftLog) snapshot() (Snapshot, error) {
 	return l.storage.Snapshot()
 }
 
+func (l *raftLog) snapshotMetadata() (SnapshotMetadata, error) {
+	if l.pendingSnapshot != nil {
+		return SnapshotMetadata{
+			Index:     l.pendingSnapshot.Metadata.Index,
+			Term:      l.pendingSnapshot.Metadata.Term,
+			ConfState: l.pendingSnapshot.Metadata.ConfState.Clone(),
+		}, nil
+	}
+	if ms, ok := l.storage.(SnapshotMetaStorage); ok {
+		return ms.SnapshotMetadata()
+	}
+	snap, err := l.storage.Snapshot()
+	if err != nil {
+		return SnapshotMetadata{}, err
+	}
+	return snap.Metadata, nil
+}
+
 // restore stages an incoming snapshot from a leader, discarding unstable entries
 // and advancing committed to the snapshot index.
 func (l *raftLog) restore(snap Snapshot) {
