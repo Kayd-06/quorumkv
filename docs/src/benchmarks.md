@@ -35,3 +35,48 @@ PR #5 introduced leader proposal & ReadIndex batching (`raft.RawNode.ProposeBatc
 | GET (LeaderLease) | 32 | 57,417 | 0.46 ms / 1.85 ms | 60,395 | 0.43 ms / 1.72 ms | 1.05x |
 
 At 3-node PUT concurrency 64 (6,400 ops), throughput dipped relative to concurrency 32 because `SnapshotThreshold=5000` triggered an automatic mid-benchmark snapshot compaction.
+
+
+## MVCC transactions, historical reads, and compaction
+
+Measured with `go run ./bench -mvcc -csv bench/results_mvcc.csv` on `linux/amd64` (8 CPUs, `go1.27.3`, local TCP loopback, `fsync=true`). Each row is one cluster started for that workload. Throughput is completed client operations per second. A transaction counts as one operation regardless of how many keys it writes.
+
+`txn_Nops` is an unconditional transaction that puts N keys. `hist_read` reads a key at a revision captured after seeding. `hist_after_compact` compacts to that revision first, then reads at the compaction floor (the floor itself remains readable). `put_after_compact` and `txn_after_compact_2ops` compact to the current revision before the measured writes.
+
+### 3-node cluster
+
+| Workload | Clients | Ops | Throughput (ops/s) | p50 | p99 |
+|---|---:|---:|---:|---:|---:|
+| put | 1 | 200 | 1222 | 0.728 ms | 1.573 ms |
+| put | 8 | 640 | 3895 | 2.040 ms | 3.483 ms |
+| put | 32 | 1280 | 9919 | 3.034 ms | 5.886 ms |
+| txn_2ops | 1 | 200 | 1158 | 0.762 ms | 1.993 ms |
+| txn_2ops | 8 | 640 | 4010 | 1.801 ms | 4.107 ms |
+| txn_2ops | 32 | 1280 | 8033 | 3.776 ms | 6.665 ms |
+| txn_4ops | 8 | 640 | 3781 | 1.781 ms | 4.309 ms |
+| txn_8ops | 8 | 640 | 4351 | 1.666 ms | 3.699 ms |
+| latest_read | 8 | 640 | 17159 | 0.353 ms | 1.614 ms |
+| hist_read | 8 | 640 | 18629 | 0.306 ms | 1.170 ms |
+| hist_after_compact | 8 | 320 | 16611 | 0.352 ms | 1.383 ms |
+| put_after_compact | 8 | 640 | 5459 | 1.437 ms | 3.057 ms |
+| txn_after_compact_2ops | 8 | 640 | 5099 | 1.368 ms | 2.878 ms |
+
+### 5-node cluster
+
+| Workload | Clients | Ops | Throughput (ops/s) | p50 | p99 |
+|---|---:|---:|---:|---:|---:|
+| put | 1 | 200 | 1429 | 0.609 ms | 1.600 ms |
+| put | 8 | 640 | 3996 | 1.910 ms | 3.447 ms |
+| put | 32 | 1280 | 9385 | 3.088 ms | 6.364 ms |
+| txn_2ops | 1 | 200 | 1408 | 0.602 ms | 1.682 ms |
+| txn_2ops | 8 | 640 | 4089 | 1.783 ms | 3.834 ms |
+| txn_2ops | 32 | 1280 | 6146 | 5.169 ms | 9.629 ms |
+| txn_4ops | 8 | 640 | 3261 | 2.173 ms | 4.853 ms |
+| txn_8ops | 8 | 640 | 2932 | 2.556 ms | 4.940 ms |
+| latest_read | 8 | 640 | 12935 | 0.443 ms | 2.089 ms |
+| hist_read | 8 | 640 | 14246 | 0.404 ms | 1.725 ms |
+| hist_after_compact | 8 | 320 | 13832 | 0.409 ms | 1.647 ms |
+| put_after_compact | 8 | 640 | 3465 | 2.307 ms | 4.323 ms |
+| txn_after_compact_2ops | 8 | 640 | 2964 | 2.353 ms | 6.223 ms |
+
+These are single runs on a shared machine, so small differences between nearby rows are not meaningful. A 2-key transaction is close to a plain put at low and moderate client counts. At 32 clients, the transaction workload is slower than plain puts, especially on 5 nodes. On 5 nodes, increasing a transaction from 2 to 8 puts lowers throughput. The 3-node 8-put row did not show that drop in this run.

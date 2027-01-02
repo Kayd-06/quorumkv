@@ -30,3 +30,13 @@ During PR #4 CI, seed `1097` caught a real membership-rollback bug after local c
 | `TestJepsenStaleModeExcluded` | — | Stale | — | — | Excluded |
 
 Every PR run uploads the generated Porcupine HTML visualizations as GitHub Actions artifacts, and `.github/workflows/jepsen-nightly.yml` runs extended 60s-per-scenario suites nightly.
+
+## 3. MVCC transactions and historical reads
+
+`TestKVSimRandomizedTxnAndCompaction` runs randomized multi-key transfers and replicated MVCC compaction on a 5-node deterministic cluster with drops, duplicates, and leader crashes. The local run covered **40 seeds**, **640 transfer steps**, **157 compactions**, and **0 violations**. Every live replica is checked at every retained revision for balance conservation, and a transfer counter detects double application.
+
+`MVCCModel` checks atomic compare/then/else transactions, historical reads at a revision, and compaction as one linearizable history. It is not partitioned by key, because one transaction can touch several keys.
+
+`TestJepsenMVCCTxnFaults` runs that model against a real 5-process cluster with the same nemesis. The local run recorded **4,700 ops** (4,694 completed, 6 unknown): 2,127 transactions, 1,389 latest read transactions, 811 historical read transactions, and 373 compactions, with **5 faults** (1 SIGKILL, 1 SIGSTOP, 3 partitions). Porcupine returned `Ok` in 3.45s.
+
+`TestMVCCCheckerCatchesHalfAppliedTxn` applies only the first write of a two-key branch on a local store, then records that operation as an atomic transaction. A concurrent snapshot sees one key written and the other missing. The checker returned `Illegal`, so it rejects a torn transaction.

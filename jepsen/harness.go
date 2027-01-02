@@ -484,12 +484,12 @@ func RunNemesis(ctx context.Context, c *Cluster, seed int64, interval time.Durat
 }
 
 type WorkloadConfig struct {
-	Clients     int
-	Keys        []string
-	Stale       bool
-	IncludeDel  bool
-	OpTimeout   time.Duration
-	Seed        int64
+	Clients    int
+	Keys       []string
+	Stale      bool
+	IncludeDel bool
+	OpTimeout  time.Duration
+	Seed       int64
 }
 
 type WorkloadResult struct {
