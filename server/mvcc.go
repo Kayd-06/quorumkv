@@ -214,7 +214,7 @@ func (s *Server) Txn(ctx context.Context, req *pb.TxnRequest) (*pb.TxnResponse, 
 		return &pb.TxnResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, writeStatusError(err)
 	}
 	resp := &pb.TxnResponse{Duplicate: res.Duplicate, Revision: res.Revision}
 	if res.Txn != nil {
@@ -266,7 +266,7 @@ func (s *Server) Compact(ctx context.Context, req *pb.CompactRequest) (*pb.Compa
 		return &pb.CompactResponse{NotLeader: true, LeaderHint: s.leaderHint()}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, writeStatusError(err)
 	}
 	if !res.Compacted {
 		if req.Revision > res.Revision {

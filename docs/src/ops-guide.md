@@ -22,6 +22,28 @@ qkvctl --endpoints 10.0.0.1:7001 leader transfer 2
 qkvctl --endpoints 10.0.0.1:7001 member remove 4
 ```
 
+## Flow Control & Backpressure Tuning
+
+quorumkv enforces two bounded write-path limits on the leader to keep memory bounded under overload and prevent a stalled or slow follower from exhausting heap:
+
+| Flag / Config | Default | Effect |
+|---|---:|---|
+| `--proposal-queue-size` (`server.Config.ProposalQueueSize`) | `256` | Bounded buffered channel between gRPC/HTTP handlers and the Raft loop. When full, new writes fail fast instead of queueing unbounded goroutines. |
+| `--max-uncommitted-bytes` (`raft.Config.MaxUncommittedEntriesSize`) | `16 MiB` | Caps aggregate payload bytes of uncommitted entries on the leader. |
+| `raft.Config.MaxInflightMsgs` / `MaxInflightBytes` | `256` / `8 MiB` | Caps in-flight pipelined `AppendEntries` per follower in `StateReplicate`. |
+| `raft.Config.MaxSizePerMsg` / `MaxEntriesPerMsg` | `1 MiB` / `64` | Caps payload bytes and entry count per `AppendEntries` RPC. |
+
+### Safety & Recovery Guarantees
+- **Always allows at least one entry**: When uncommitted bytes is `0`, the first proposal (or batch) is always accepted even if its size exceeds `MaxUncommittedEntriesSize`, so a large single write cannot permanently deadlock the cluster.
+- **Membership changes are never dropped**: `ConfChange` proposals bypass `MaxUncommittedEntriesSize` so operators can always remove a dead/slow node or rebalance membership during a write storm.
+- **Client retry behavior**: Dropped proposals return `raft.ErrProposalDropped`, mapped to gRPC `codes.ResourceExhausted` and HTTP `429 Too Many Requests` with `Retry-After: 1`. The Go client (`client.Client`) automatically retries `ResourceExhausted` on the leader with jittered exponential backoff while reusing the same `(ClientID, SeqNum)`, preserving exactly-once write semantics.
+
+### Flow-Control Prometheus Metrics
+Monitor these on `GET /metrics`:
+- `quorumkv_raft_proposals_dropped_total` — counter of proposals rejected by queue or uncommitted-byte limits. Sustained non-zero rates indicate write saturation or slow WAL `fsync`.
+- `quorumkv_raft_uncommitted_bytes` — current uncommitted entry payload bytes on the leader.
+- `quorumkv_raft_follower_progress_state{peer="<id>"}` — per-follower replication state on the leader (`0=Probe`, `1=Replicate`, `2=Snapshot`). A peer stuck in `0` or `2` points to network loss or heavy lag.
+
 ## Embedded UI Safety
 - The embedded 3D visualizer (`--ui-addr`) is **read-only by default**.
 - Never pass `--demo-faults` in production; it is intended strictly for local demos and fault-injection workshops.

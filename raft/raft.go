@@ -23,10 +23,12 @@ type raftCore struct {
 	log *raftLog
 
 	// Volatile leader state.
-	progress        map[NodeID]*Progress
-	pendingRemoved  map[uint64]NodeID
-	leadTransferee  NodeID
-	transferElapsed int
+	progress           map[NodeID]*Progress
+	pendingRemoved     map[uint64]NodeID
+	uncommittedSize    uint64
+	maxUncommittedSize uint64
+	leadTransferee     NodeID
+	transferElapsed    int
 
 	// Election state.
 	votes            map[NodeID]bool
@@ -116,28 +118,29 @@ func newRaftCore(cfg Config) (*raftCore, error) {
 	}
 
 	r := &raftCore{
-		id:               cfg.ID,
-		voters:           make(map[NodeID]bool),
-		learners:         make(map[NodeID]bool),
-		addresses:        make(map[NodeID]string),
-		initialConf:      baseConf.Clone(),
-		everMember:       !cfg.Join,
-		role:             RoleFollower,
-		term:             hs.Term,
-		vote:             hs.Vote,
-		log:              rl,
-		preVote:          cfg.PreVote,
-		electionTick:     cfg.ElectionTick,
-		heartbeatTck:     cfg.HeartbeatTick,
-		maxEntPerMsg:     maxEnt,
-		maxSizePerMsg:    maxSize,
-		maxInflightMsgs:  maxInflight,
-		maxInflightBytes: maxInflightBytes,
-		rng:              rng,
-		progress:         make(map[NodeID]*Progress),
-		pendingRemoved:   make(map[uint64]NodeID),
-		votes:            make(map[NodeID]bool),
-		preVotes:         make(map[NodeID]bool),
+		id:                 cfg.ID,
+		voters:             make(map[NodeID]bool),
+		learners:           make(map[NodeID]bool),
+		addresses:          make(map[NodeID]string),
+		initialConf:        baseConf.Clone(),
+		everMember:         !cfg.Join,
+		role:               RoleFollower,
+		term:               hs.Term,
+		vote:               hs.Vote,
+		log:                rl,
+		preVote:            cfg.PreVote,
+		electionTick:       cfg.ElectionTick,
+		heartbeatTck:       cfg.HeartbeatTick,
+		maxEntPerMsg:       maxEnt,
+		maxSizePerMsg:      maxSize,
+		maxInflightMsgs:    maxInflight,
+		maxInflightBytes:   maxInflightBytes,
+		maxUncommittedSize: cfg.MaxUncommittedEntriesSize,
+		rng:                rng,
+		progress:           make(map[NodeID]*Progress),
+		pendingRemoved:     make(map[uint64]NodeID),
+		votes:              make(map[NodeID]bool),
+		preVotes:           make(map[NodeID]bool),
 	}
 
 	r.recomputeConfState()
@@ -486,21 +489,33 @@ func (r *raftCore) status() Status {
 	lastIdx := r.log.lastIndex()
 	lastTerm := r.log.lastTerm()
 	snap, _ := r.log.snapshot()
+	var prog map[NodeID]ProgressState
+	if r.role == RoleLeader && len(r.progress) > 0 {
+		prog = make(map[NodeID]ProgressState, len(r.progress))
+		for id, pr := range r.progress {
+			if id == r.id {
+				continue
+			}
+			prog[id] = pr.State
+		}
+	}
 	return Status{
-		ID:            r.id,
-		Role:          r.role,
-		Term:          r.term,
-		Vote:          r.vote,
-		Lead:          r.lead,
-		CommitIndex:   r.log.committed,
-		LastApplied:   r.log.applied,
-		FirstIndex:    r.log.firstIndex(),
-		LastIndex:     lastIdx,
-		LastTerm:      lastTerm,
-		SnapshotIndex: snap.Metadata.Index,
-		SnapshotTerm:  snap.Metadata.Term,
-		ConfState:     r.confState(),
-		Removed:       r.removed,
+		ID:               r.id,
+		Role:             r.role,
+		Term:             r.term,
+		Vote:             r.vote,
+		Lead:             r.lead,
+		CommitIndex:      r.log.committed,
+		LastApplied:      r.log.applied,
+		FirstIndex:       r.log.firstIndex(),
+		LastIndex:        lastIdx,
+		LastTerm:         lastTerm,
+		SnapshotIndex:    snap.Metadata.Index,
+		SnapshotTerm:     snap.Metadata.Term,
+		ConfState:        r.confState(),
+		Removed:          r.removed,
+		UncommittedBytes: r.uncommittedSize,
+		Progress:         prog,
 	}
 }
 
@@ -569,6 +584,13 @@ func (r *raftCore) proposeBatch(datas [][]byte) (uint64, uint64, error) {
 	if len(datas) == 0 {
 		return r.log.lastIndex(), r.term, nil
 	}
+	var batchBytes uint64
+	for _, d := range datas {
+		batchBytes += uint64(len(d))
+	}
+	if !r.increaseUncommittedSize(batchBytes) {
+		return 0, 0, ErrProposalDropped
+	}
 	firstIdx := r.log.lastIndex() + 1
 	ents := make([]Entry, len(datas))
 	for i, d := range datas {
@@ -597,6 +619,9 @@ func (r *raftCore) proposeWithIndex(data []byte) (uint64, uint64, error) {
 	}
 	if r.leadTransferee != 0 {
 		return 0, 0, ErrTransferInProgress
+	}
+	if !r.increaseUncommittedSize(uint64(len(data))) {
+		return 0, 0, ErrProposalDropped
 	}
 	cp := make([]byte, len(data))
 	copy(cp, data)
@@ -815,9 +840,11 @@ func (r *raftCore) becomeFollower(term uint64, lead NodeID) {
 	r.heartbeatElapsed = 0
 	r.leadTransferee = 0
 	r.transferElapsed = 0
+	r.uncommittedSize = 0
 	clear(r.votes)
 	clear(r.preVotes)
 	r.pendingReads = nil
+	r.uncommittedSize = 0
 	r.resetRandomizedElectionTimeout()
 }
 
@@ -1069,9 +1096,51 @@ func (r *raftCore) countGrantedVoters(votes map[NodeID]bool) int {
 	return n
 }
 
+func (r *raftCore) increaseUncommittedSize(bytes uint64) bool {
+	if r.maxUncommittedSize > 0 && r.uncommittedSize > 0 && r.uncommittedSize+bytes > r.maxUncommittedSize {
+		return false
+	}
+	r.uncommittedSize += bytes
+	return true
+}
+
+func (r *raftCore) reduceUncommittedSize(oldCommit, newCommit uint64) {
+	if r.uncommittedSize == 0 || newCommit <= oldCommit {
+		return
+	}
+	lo := oldCommit + 1
+	if first := r.log.firstIndex(); lo < first {
+		lo = first
+	}
+	if lo > newCommit {
+		r.uncommittedSize = 0
+		return
+	}
+	ents, err := r.log.slice(lo, newCommit+1)
+	if err != nil {
+		r.uncommittedSize = 0
+		return
+	}
+	var freed uint64
+	for _, e := range ents {
+		if e.Type == EntryNormal {
+			freed += uint64(len(e.Data))
+		}
+	}
+	if freed >= r.uncommittedSize {
+		r.uncommittedSize = 0
+	} else {
+		r.uncommittedSize -= freed
+	}
+}
+
 func (r *raftCore) commitTo(idx uint64) {
 	if idx > r.log.committed {
+		oldCommit := r.log.committed
 		r.log.committed = idx
+		if r.role == RoleLeader {
+			r.reduceUncommittedSize(oldCommit, idx)
+		}
 		if r.role == RoleLeader && len(r.pendingRemoved) > 0 {
 			for remIdx, target := range r.pendingRemoved {
 				if remIdx <= r.log.committed {

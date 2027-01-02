@@ -479,20 +479,22 @@ type ApplyMsg struct {
 
 // Status is a point-in-time snapshot of a node's Raft state.
 type Status struct {
-	ID            NodeID
-	Role          Role
-	Term          uint64
-	Vote          NodeID
-	Lead          NodeID
-	CommitIndex   uint64
-	LastApplied   uint64
-	FirstIndex    uint64
-	LastIndex     uint64
-	LastTerm      uint64
-	SnapshotIndex uint64
-	SnapshotTerm  uint64
-	ConfState     ConfState
-	Removed       bool
+	ID               NodeID
+	Role             Role
+	Term             uint64
+	Vote             NodeID
+	Lead             NodeID
+	CommitIndex      uint64
+	LastApplied      uint64
+	FirstIndex       uint64
+	LastIndex        uint64
+	LastTerm         uint64
+	SnapshotIndex    uint64
+	SnapshotTerm     uint64
+	ConfState        ConfState
+	Removed          bool
+	UncommittedBytes uint64
+	Progress         map[NodeID]ProgressState
 }
 
 var (
@@ -521,4 +523,8 @@ var (
 	ErrTransferInProgress = errors.New("raft: leadership transfer in progress")
 	// ErrInvalidTransferTarget is returned when transferring leadership to a non-voter or self.
 	ErrInvalidTransferTarget = errors.New("raft: invalid leadership transfer target")
+	// ErrProposalDropped is returned when a proposal is rejected by flow control
+	// (e.g., uncommitted log bytes exceed MaxUncommittedEntriesSize or the
+	// server proposal queue is full). Callers should retry with jittered backoff.
+	ErrProposalDropped = errors.New("raft: proposal dropped")
 )
