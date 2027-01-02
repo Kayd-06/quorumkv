@@ -300,6 +300,63 @@ func (c *Cluster) FindLeader() uint64 {
 	return st.LeaderId
 }
 
+// AddNode starts a new node process, registers it with the fault proxy, and
+// promotes it into the cluster as a voter without removing it.
+func (c *Cluster) AddNode(newID uint64) (*NodeProcess, error) {
+	ip := fmt.Sprintf("127.0.0.%d", 100+newID)
+	ports, err := reservePorts(ip, 2)
+	if err != nil {
+		return nil, err
+	}
+	grpcAddr := fmt.Sprintf("%s:%d", ip, ports[0])
+	httpAddr := fmt.Sprintf("%s:%d", ip, ports[1])
+	proxyAddr, err := c.Proxy.RegisterNode(newID, ip, grpcAddr)
+	if err != nil {
+		return nil, err
+	}
+	dataDir := filepath.Join(c.BaseDir, fmt.Sprintf("node-%d-%d", newID, time.Now().UnixNano()))
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	cli, err := client.New(c.DirectAddrs())
+	if err != nil {
+		return nil, err
+	}
+	defer cli.Close()
+
+	var joinParts []string
+	for _, id := range c.NodeIDs {
+		joinParts = append(joinParts, c.Proxy.ProxyAddr(id))
+	}
+
+	np := &NodeProcess{
+		ID:        newID,
+		IP:        ip,
+		GRPCAddr:  grpcAddr,
+		HTTPAddr:  httpAddr,
+		ProxyAddr: proxyAddr,
+		DataDir:   dataDir,
+		LeaseRead: c.Lease,
+		joinArg:   strings.Join(joinParts, ","),
+		binPath:   c.BinPath,
+	}
+	if err := np.Start(); err != nil {
+		return nil, err
+	}
+
+	time.Sleep(400 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	err = cli.AddMember(ctx, newID, proxyAddr, false)
+	cancel()
+	if err != nil {
+		_ = np.Kill()
+		return nil, fmt.Errorf("AddMember(%d): %w", newID, err)
+	}
+	return np, nil
+}
+
 func (c *Cluster) AddAndRemoveNode(newID uint64) error {
 	ip := fmt.Sprintf("127.0.0.%d", 100+newID)
 	ports, err := reservePorts(ip, 2)

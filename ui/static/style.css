@@ -799,6 +799,8 @@ body { background: var(--stone); }
 .lentry .l-term { color: #6a5e54; font-size: 11px; }
 .lentry .l-op { font-family: var(--mono); font-size: 10.5px; font-weight: 500; letter-spacing: 0.02em; color: #2b241f; }
 .lentry .l-op.noop, .lentry .l-op.conf { color: #7a6e63; }
+.lentry .l-op.txn { color: #b54d21; }
+.lentry .l-op.compact { color: #2b6b59; }
 .lentry .l-kv { min-width: 0; overflow-wrap: anywhere; }
 .lentry .l-key { color: #1f1a16; font-weight: 500; }
 .lentry .l-val { color: #5b5048; margin-left: 3px; }
