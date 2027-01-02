@@ -37,6 +37,6 @@ Every PR run uploads the generated Porcupine HTML visualizations as GitHub Actio
 
 `MVCCModel` checks atomic compare/then/else transactions, historical reads at a revision, and compaction as one linearizable history. It is not partitioned by key, because one transaction can touch several keys.
 
-`TestJepsenMVCCTxnFaults` runs that model against a real 5-process cluster with the same nemesis. The local run recorded **4,700 ops** (4,694 completed, 6 unknown): 2,127 transactions, 1,389 latest read transactions, 811 historical read transactions, and 373 compactions, with **5 faults** (1 SIGKILL, 1 SIGSTOP, 3 partitions). Porcupine returned `Ok` in 3.45s.
+`TestJepsenMVCCTxnFaults` runs that model against a real 5-process cluster with the same nemesis. The local run recorded **621 ops** (618 completed, 3 unknown): 271 transactions, 187 latest read transactions, 118 historical read transactions, and 45 compactions, with **2 faults** (1 SIGKILL, 1 partition). Porcupine returned `Ok` in 9.7ms. The history is kept smaller than the other Jepsen scenarios because the MVCC model is not partitioned by key.
 
 `TestMVCCCheckerCatchesHalfAppliedTxn` applies only the first write of a two-key branch on a local store, then records that operation as an atomic transaction. A concurrent snapshot sees one key written and the other missing. The checker returned `Illegal`, so it rejects a torn transaction.

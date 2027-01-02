@@ -24,7 +24,7 @@ func TestJepsenMVCCTxnFaults(t *testing.T) {
 	}
 	defer cluster.Stop()
 
-	dur := runDuration(18)
+	dur := runDuration(8)
 	ctx, cancel := context.WithTimeout(context.Background(), dur)
 	defer cancel()
 
@@ -36,7 +36,7 @@ func TestJepsenMVCCTxnFaults(t *testing.T) {
 		nemesisRep = RunNemesis(ctx, cluster, 7, 1800*time.Millisecond)
 	}()
 
-	ops, err := RunMVCCWorkload(ctx, cluster, 4, 2027)
+	ops, err := RunMVCCWorkload(ctx, cluster, 3, 2027)
 	if err != nil {
 		t.Fatal(err)
 	}

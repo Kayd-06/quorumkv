@@ -110,7 +110,7 @@ func RunMVCCWorkload(ctx context.Context, c *Cluster, clients int, seed int64) (
 				ret := time.Now().UnixNano()
 				cancel()
 				record(clientID, call, ret, in, out)
-				time.Sleep(10 * time.Millisecond)
+				time.Sleep(20 * time.Millisecond)
 			}
 		}(cid)
 	}

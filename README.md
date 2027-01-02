@@ -285,7 +285,7 @@ go run ./bench -csv bench/results.csv
 \* On Linux, Go's `time.Now()` reads `CLOCK_MONOTONIC`, which continues advancing while a process is frozen by `SIGSTOP`. Consequently, a pause longer than the lease window expires the lease before `SIGCONT` returns — leaving only the narrow race window between `hasValidLease()` and socket write.  
 \*\* When the leader-lease clock assumption (`drift < election_timeout / 2`) is violated via honest clock injection (`server.Config.Clock`), an isolated old leader serves a stale value (`"v1"` after `"v2"` committed on the new majority leader). Porcupine catches the exact linearizability violation (`Illegal`) and writes the counterexample HTML visualization. Use default **ReadIndex** whenever strict linearizability is required without bounded-clock guarantees.
 
-MVCC verification adds `TestKVSimRandomizedTxnAndCompaction` (40 seeds, 640 steps, 157 compactions, 0 violations) and `TestJepsenMVCCTxnFaults` (4,700 ops, 5 faults, Porcupine `Ok`). `TestMVCCCheckerCatchesHalfAppliedTxn` confirms the checker rejects a half-applied transaction (`Illegal`).
+MVCC verification adds `TestKVSimRandomizedTxnAndCompaction` (40 seeds, 640 steps, 157 compactions, 0 violations) and `TestJepsenMVCCTxnFaults` (621 ops, 2 faults, Porcupine `Ok`). `TestMVCCCheckerCatchesHalfAppliedTxn` confirms the checker rejects a half-applied transaction (`Illegal`).
 
 MVCC cluster benchmarks are in [docs/src/benchmarks.md](docs/src/benchmarks.md), produced by `go run ./bench -mvcc -csv bench/results_mvcc.csv`.
 
