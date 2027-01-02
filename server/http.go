@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -76,6 +77,19 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(&b, "# HELP quorumkv_raft_commit_index Highest committed Raft log index.\n# TYPE quorumkv_raft_commit_index gauge\nquorumkv_raft_commit_index %d\n", st.CommitIndex)
 	fmt.Fprintf(&b, "# HELP quorumkv_raft_applied_index Highest applied Raft log index.\n# TYPE quorumkv_raft_applied_index gauge\nquorumkv_raft_applied_index %d\n", st.LastApplied)
 	fmt.Fprintf(&b, "# HELP quorumkv_raft_snapshot_index Last compacted snapshot index.\n# TYPE quorumkv_raft_snapshot_index gauge\nquorumkv_raft_snapshot_index %d\n", st.SnapshotIndex)
+	fmt.Fprintf(&b, "# HELP quorumkv_raft_proposals_dropped_total Total proposals dropped by flow control.\n# TYPE quorumkv_raft_proposals_dropped_total counter\nquorumkv_raft_proposals_dropped_total %d\n", s.reqProposalDropped.Load())
+	fmt.Fprintf(&b, "# HELP quorumkv_raft_uncommitted_bytes Aggregate payload bytes of uncommitted entries on the leader.\n# TYPE quorumkv_raft_uncommitted_bytes gauge\nquorumkv_raft_uncommitted_bytes %d\n", st.UncommittedBytes)
+	if len(st.Progress) > 0 {
+		fmt.Fprintf(&b, "# HELP quorumkv_raft_follower_progress_state Per-follower replication state (0=Probe, 1=Replicate, 2=Snapshot).\n# TYPE quorumkv_raft_follower_progress_state gauge\n")
+		peerIDs := make([]raft.NodeID, 0, len(st.Progress))
+		for id := range st.Progress {
+			peerIDs = append(peerIDs, id)
+		}
+		slices.Sort(peerIDs)
+		for _, id := range peerIDs {
+			fmt.Fprintf(&b, "quorumkv_raft_follower_progress_state{peer=\"%d\"} %d\n", id, st.Progress[id])
+		}
+	}
 	fmt.Fprintf(&b, "# HELP quorumkv_kv_keys Number of keys in the KV state machine.\n# TYPE quorumkv_kv_keys gauge\nquorumkv_kv_keys %d\n", s.kvStore.Len())
 	fmt.Fprintf(&b, "# HELP quorumkv_kv_requests_total Total KV RPC requests by operation.\n# TYPE quorumkv_kv_requests_total counter\n")
 	fmt.Fprintf(&b, "quorumkv_kv_requests_total{op=\"put\"} %d\n", s.reqPutTotal.Load())
@@ -164,7 +178,7 @@ func (s *Server) handleHTTPKV(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			writeRPCError(w, err)
 			return
 		}
 		if resp.NotLeader {
@@ -182,7 +196,7 @@ func (s *Server) handleHTTPKV(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			writeRPCError(w, err)
 			return
 		}
 		if resp.NotLeader {
@@ -232,7 +246,7 @@ func (s *Server) handleHTTPCAS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeRPCError(w, err)
 		return
 	}
 	if resp.NotLeader {
@@ -288,13 +302,12 @@ func (s *Server) handleHTTPScan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": out, "revision": resp.Revision})
 }
 
-
 func (s *Server) handleHTTPMembers(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		resp, err := s.ListMembers(r.Context(), &pb.ListMembersRequest{})
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			writeRPCError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, resp)
@@ -437,6 +450,9 @@ func writeRPCError(w http.ResponseWriter, err error) {
 			code = http.StatusGone
 		case codes.InvalidArgument:
 			code = http.StatusBadRequest
+		case codes.ResourceExhausted:
+			w.Header().Set("Retry-After", "1")
+			code = http.StatusTooManyRequests
 		}
 	}
 	writeJSON(w, code, map[string]string{"error": err.Error()})

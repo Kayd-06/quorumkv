@@ -198,6 +198,12 @@ func (c *Client) Compact(ctx context.Context, rev uint64) (CompactResult, error)
 		if err != nil && isTerminalRPCError(err) {
 			return CompactResult{}, mapRPCError(err)
 		}
+		if isOverloadedErr(err) {
+			if berr := sleepBackoff(ctx, attempt); berr != nil {
+				return CompactResult{}, err
+			}
+			continue
+		}
 		if err == nil && !resp.NotLeader {
 			c.setLeader(addr)
 			return CompactResult{CompactedRevision: resp.CompactedRevision, Revision: resp.Revision, Duplicate: resp.Duplicate}, nil
@@ -399,6 +405,12 @@ func (b *TxnBuilder) Commit() (TxnResult, error) {
 		cancel()
 		if err != nil && isTerminalRPCError(err) {
 			return TxnResult{}, mapRPCError(err)
+		}
+		if isOverloadedErr(err) {
+			if berr := sleepBackoff(b.ctx, attempt); berr != nil {
+				return TxnResult{}, err
+			}
+			continue
 		}
 		if err == nil && !resp.NotLeader {
 			b.c.setLeader(addr)

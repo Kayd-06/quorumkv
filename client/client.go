@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,7 +14,9 @@ import (
 	"github.com/Kayd-06/quorumkv/kv"
 	pb "github.com/Kayd-06/quorumkv/proto"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // Client is a concurrency-safe Go client for quorumkv with automatic leader
@@ -146,11 +149,19 @@ func (c *Client) rotateAddr(failed string) string {
 	return next
 }
 
+func isOverloadedErr(err error) bool {
+	st, ok := status.FromError(err)
+	return ok && st.Code() == codes.ResourceExhausted
+}
+
+// sleepBackoff waits for a jittered exponential backoff duration in
+// [0.5*base, base) where base = min(20ms * 2^attempt, 500ms).
 func sleepBackoff(ctx context.Context, attempt int) error {
-	d := 20 * time.Millisecond * (1 << min(attempt, 5))
-	if d > 500*time.Millisecond {
-		d = 500 * time.Millisecond
+	base := 20 * time.Millisecond * (1 << min(attempt, 5))
+	if base > 500*time.Millisecond {
+		base = 500 * time.Millisecond
 	}
+	d := time.Duration(float64(base) * (0.5 + 0.5*mathrand.Float64()))
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
@@ -181,6 +192,12 @@ func (c *Client) Put(ctx context.Context, key string, value []byte) error {
 		if err == nil && !resp.NotLeader {
 			c.setLeader(addr)
 			return nil
+		}
+		if isOverloadedErr(err) {
+			if berr := sleepBackoff(ctx, attempt); berr != nil {
+				return err
+			}
+			continue
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -277,6 +294,12 @@ func (c *Client) Delete(ctx context.Context, key string) (bool, error) {
 			c.setLeader(addr)
 			return resp.Deleted, nil
 		}
+		if isOverloadedErr(err) {
+			if berr := sleepBackoff(ctx, attempt); berr != nil {
+				return false, err
+			}
+			continue
+		}
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
@@ -319,6 +342,12 @@ func (c *Client) CompareAndSwap(ctx context.Context, key string, expectedExists 
 			SeqNum:         seq,
 		})
 		cancel()
+		if isOverloadedErr(err) {
+			if berr := sleepBackoff(ctx, attempt); berr != nil {
+				return CASResult{}, err
+			}
+			continue
+		}
 		if err == nil && !resp.NotLeader {
 			c.setLeader(addr)
 			return CASResult{

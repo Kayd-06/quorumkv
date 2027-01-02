@@ -44,6 +44,12 @@ type Config struct {
 	// MaxInflightBytes caps the total in-flight entry bytes per follower in
 	// StateReplicate. Defaults to 8 MiB if 0.
 	MaxInflightBytes uint64
+	// MaxUncommittedEntriesSize caps the aggregate payload bytes of uncommitted
+	// entries on the leader. Proposals that would exceed this limit return
+	// ErrProposalDropped, except that at least one entry is always permitted when
+	// uncommitted size is 0 and ConfChange proposals are never dropped so
+	// operators can recover an overloaded cluster. 0 disables the limit.
+	MaxUncommittedEntriesSize uint64
 	// PreVote enables the PreVote extension (Raft dissertation section 9.6) to
 	// prevent partitioned nodes from disrupting an active leader.
 	PreVote bool
