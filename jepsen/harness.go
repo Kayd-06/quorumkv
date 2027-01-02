@@ -28,13 +28,14 @@ type NodeProcess struct {
 	DataDir   string
 	LeaseRead bool
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	paused  bool
-	stopped bool
-	joinArg string
-	peers   string
-	binPath string
+	mu        sync.Mutex
+	cmd       *exec.Cmd
+	paused    bool
+	stopped   bool
+	joinArg   string
+	peers     string
+	binPath   string
+	extraArgs []string
 }
 
 // Cluster manages N real quorumkv processes wired through a ProxyMesh.
@@ -45,6 +46,9 @@ type Cluster struct {
 	Nodes   map[uint64]*NodeProcess
 	NodeIDs []uint64
 	Lease   bool
+	// ExtraArgs are appended to every node's quorumkv command line (for example
+	// benchmark knobs such as --max-inflight-msgs=1).
+	ExtraArgs []string
 
 	mu sync.Mutex
 }
@@ -84,14 +88,20 @@ func reservePorts(ip string, n int) ([]int, error) {
 // StartCluster boots n real quorumkv processes on localhost with per-node data
 // directories and a zero-root per-link TCP proxy mesh between them.
 func StartCluster(binPath, baseDir string, n int, leaseRead bool) (*Cluster, error) {
+	return StartClusterWithArgs(binPath, baseDir, n, leaseRead, nil)
+}
+
+// StartClusterWithArgs is StartCluster with extra quorumkv flags applied to every node.
+func StartClusterWithArgs(binPath, baseDir string, n int, leaseRead bool, extraArgs []string) (*Cluster, error) {
 	mesh := NewProxyMesh()
 	c := &Cluster{
-		BinPath: binPath,
-		BaseDir: baseDir,
-		Proxy:   mesh,
-		Nodes:   make(map[uint64]*NodeProcess, n),
-		NodeIDs: make([]uint64, 0, n),
-		Lease:   leaseRead,
+		BinPath:   binPath,
+		BaseDir:   baseDir,
+		Proxy:     mesh,
+		Nodes:     make(map[uint64]*NodeProcess, n),
+		NodeIDs:   make([]uint64, 0, n),
+		Lease:     leaseRead,
+		ExtraArgs: extraArgs,
 	}
 
 	var peerParts []string
@@ -124,6 +134,7 @@ func StartCluster(binPath, baseDir string, n int, leaseRead bool) (*Cluster, err
 			DataDir:   dataDir,
 			LeaseRead: leaseRead,
 			binPath:   binPath,
+			extraArgs: extraArgs,
 		}
 		c.Nodes[id] = np
 		c.NodeIDs = append(c.NodeIDs, id)
@@ -173,6 +184,7 @@ func (n *NodeProcess) Start() error {
 		args = append(args, fmt.Sprintf("--peers=%s", n.peers))
 	}
 
+	args = append(args, n.extraArgs...)
 	cmd := exec.Command(n.binPath, args...)
 	logFile, err := os.OpenFile(filepath.Join(n.DataDir, "node.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err == nil {

@@ -64,6 +64,8 @@ func main() {
 	catchUpThreshold := flag.Uint64("catchup-threshold", 10, "max log lag before auto-promoting a learner")
 	proposalQueueSize := flag.Int("proposal-queue-size", 256, "max buffered proposals before rejecting with ResourceExhausted/429")
 	maxUncommittedBytes := flag.Uint64("max-uncommitted-bytes", 16*1024*1024, "max uncommitted proposal payload bytes on leader")
+	maxInflightMsgs := flag.Int("max-inflight-msgs", 0, "max in-flight pipelined AppendEntries per follower (0 = Raft default 256; 1 disables pipelining)")
+	maxInflightBytes := flag.Uint64("max-inflight-bytes", 0, "max in-flight pipelined AppendEntries bytes per follower (0 = Raft default 8 MiB)")
 	leaseRead := flag.Bool("lease-read", false, "enable leader-lease linearizable reads (assumes bounded clock drift < election_timeout/2)")
 	syncWAL := flag.Bool("sync", true, "fsync WAL writes to disk")
 	uiAddr := flag.String("ui-addr", "", "optional embedded 3D cluster visualizer address (e.g. 127.0.0.1:8090)")
@@ -102,6 +104,8 @@ func main() {
 		CatchUpThreshold:          *catchUpThreshold,
 		ProposalQueueSize:         *proposalQueueSize,
 		MaxUncommittedEntriesSize: *maxUncommittedBytes,
+		MaxInflightMsgs:           *maxInflightMsgs,
+		MaxInflightBytes:          *maxInflightBytes,
 		EnableLeaseRead:           *leaseRead,
 		Sync:                      *syncWAL,
 	})
