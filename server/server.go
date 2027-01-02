@@ -153,6 +153,7 @@ type Server struct {
 	readCh     chan readIndexCall
 	statusCh   chan chan raft.Status
 	stopCh     chan struct{}
+	sseStopCh  chan struct{}
 	doneCh     chan struct{}
 	stopOnce   sync.Once
 	removeOnce sync.Once
@@ -173,6 +174,9 @@ type Server struct {
 	reqDelTotal        atomic.Int64
 	reqCASTotal        atomic.Int64
 	reqScanTotal       atomic.Int64
+	reqTxnTotal        atomic.Int64
+	reqReadTxnTotal    atomic.Int64
+	reqCompactTotal    atomic.Int64
 	reqReadIdx         atomic.Int64
 	reqLeaseRead       atomic.Int64
 	reqStaleRead       atomic.Int64
@@ -365,6 +369,7 @@ func Start(cfg Config) (*Server, error) {
 		readCh:         make(chan readIndexCall, 256),
 		statusCh:       make(chan chan raft.Status, 32),
 		stopCh:         make(chan struct{}),
+		sseStopCh:      make(chan struct{}),
 		doneCh:         make(chan struct{}),
 		applied:        applied,
 		lastSnapIdx:    snap.Metadata.Index,
@@ -430,6 +435,9 @@ func (s *Server) Done() <-chan struct{} {
 // Stop gracefully shuts down HTTP, gRPC, the Raft loop, transport, and WAL.
 func (s *Server) Stop() {
 	s.stopOnce.Do(func() {
+		// Unblock any active SSE streams before shutting down HTTP so Shutdown
+		// does not stall for the full 2-second timeout.
+		close(s.sseStopCh)
 		if s.httpSrv != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = s.httpSrv.Shutdown(ctx)
@@ -1004,6 +1012,9 @@ func (s *Server) Send(ctx context.Context, req *pb.SendRequest) (*pb.SendRespons
 }
 
 func (s *Server) Put(ctx context.Context, req *pb.PutRequest) (*pb.PutResponse, error) {
+	if req.Key == "" {
+		return nil, status.Error(codes.InvalidArgument, "key is required")
+	}
 	s.reqPutTotal.Add(1)
 	res, err := s.proposeCommand(ctx, kv.Command{
 		Op:       kv.OpPut,
@@ -1023,6 +1034,9 @@ func (s *Server) Put(ctx context.Context, req *pb.PutRequest) (*pb.PutResponse, 
 }
 
 func (s *Server) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, error) {
+	if req.Key == "" {
+		return nil, status.Error(codes.InvalidArgument, "key is required")
+	}
 	s.reqGetTotal.Add(1)
 	if req.Stale {
 		s.reqStaleRead.Add(1)
@@ -1052,6 +1066,9 @@ func (s *Server) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, 
 }
 
 func (s *Server) Delete(ctx context.Context, req *pb.DeleteRequest) (*pb.DeleteResponse, error) {
+	if req.Key == "" {
+		return nil, status.Error(codes.InvalidArgument, "key is required")
+	}
 	s.reqDelTotal.Add(1)
 	res, err := s.proposeCommand(ctx, kv.Command{
 		Op:       kv.OpDelete,
@@ -1070,6 +1087,9 @@ func (s *Server) Delete(ctx context.Context, req *pb.DeleteRequest) (*pb.DeleteR
 }
 
 func (s *Server) CompareAndSwap(ctx context.Context, req *pb.CASRequest) (*pb.CASResponse, error) {
+	if req.Key == "" {
+		return nil, status.Error(codes.InvalidArgument, "key is required")
+	}
 	s.reqCASTotal.Add(1)
 	res, err := s.proposeCommand(ctx, kv.Command{
 		Op:             kv.OpCAS,

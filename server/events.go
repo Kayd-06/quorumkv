@@ -200,7 +200,7 @@ func (s *Server) NodeState() NodeStateView {
 
 	entries, snapIdx, firstIdx := s.recentLogViews(st.CommitIndex)
 
-	opsTotal := s.reqPutTotal.Load() + s.reqGetTotal.Load() + s.reqDelTotal.Load() + s.reqCASTotal.Load() + s.reqScanTotal.Load()
+	opsTotal := s.reqPutTotal.Load() + s.reqGetTotal.Load() + s.reqDelTotal.Load() + s.reqCASTotal.Load() + s.reqScanTotal.Load() + s.reqTxnTotal.Load() + s.reqReadTxnTotal.Load() + s.reqCompactTotal.Load()
 	return NodeStateView{
 		NodeID:        uint64(s.cfg.ID),
 		Role:          st.Role.String(),
@@ -228,8 +228,8 @@ func (s *Server) recentLogViews(commitIdx uint64) ([]LogEntryView, uint64, uint6
 		return []LogEntryView{}, 0, 0
 	}
 	var snapIdx uint64
-	if snap, err := s.walStore.Snapshot(); err == nil {
-		snapIdx = snap.Metadata.Index
+	if meta, err := s.walStore.SnapshotMetadata(); err == nil {
+		snapIdx = meta.Index
 	}
 	first, err1 := s.walStore.FirstIndex()
 	last, err2 := s.walStore.LastIndex()
@@ -319,6 +319,8 @@ func (s *Server) handleDebugRaftEvents(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.sseStopCh:
 			return
 		case <-s.stopCh:
 			return

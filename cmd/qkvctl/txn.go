@@ -118,9 +118,42 @@ func parseTxn(r io.Reader) ([]client.Cmp, []client.Op, []client.Op, error) {
 	return cmps, thenOps, elseOps, nil
 }
 
+func findClosingParen(s string, open int) int {
+	inQuote := false
+	escaped := false
+	for i := open + 1; i < len(s); i++ {
+		ch := s[i]
+		if inQuote {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuote = true
+			continue
+		}
+		if ch == ')' {
+			return i
+		}
+	}
+	return -1
+}
+
 func parseCompareLine(line string) (client.Cmp, error) {
 	open := strings.IndexByte(line, '(')
-	close := strings.IndexByte(line, ')')
+	close := -1
+	if open > 0 {
+		close = findClosingParen(line, open)
+	}
 	if open <= 0 || close < open {
 		return client.Cmp{}, fmt.Errorf("compare must look like target(\"key\") op value")
 	}
@@ -220,8 +253,8 @@ func parseOpLine(line string) (client.Op, error) {
 			return client.OpRangeBounds(fields[1], fields[2], 0), nil
 		case 4:
 			n, err := strconv.Atoi(fields[3])
-			if err != nil {
-				return client.Op{}, fmt.Errorf("range limit: %w", err)
+			if err != nil || n < 0 {
+				return client.Op{}, fmt.Errorf("range limit must be a non-negative integer: %q", fields[3])
 			}
 			return client.OpRangeBounds(fields[1], fields[2], n), nil
 		default:
