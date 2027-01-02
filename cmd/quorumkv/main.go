@@ -78,6 +78,10 @@ func main() {
 		return
 	}
 
+	if err := validateFlags(*id, *tickMs, *electionTicks, *heartbeatTicks, *proposalQueueSize, *maxInflightMsgs); err != nil {
+		log.Fatalf("quorumkv: invalid flag: %v", err)
+	}
+
 	joinAddrs := parseAddrs(*joinRaw)
 	var peers map[raft.NodeID]string
 	var err error
@@ -140,4 +144,29 @@ func main() {
 	case <-srv.Done():
 		log.Printf("quorumkv node %d exited cleanly (removed from cluster)", *id)
 	}
+}
+
+func validateFlags(id uint64, tickMs, electionTicks, heartbeatTicks, proposalQueueSize, maxInflightMsgs int) error {
+	if id == 0 {
+		return fmt.Errorf("--id must be > 0")
+	}
+	if tickMs <= 0 {
+		return fmt.Errorf("--tick-ms must be > 0 (got %d)", tickMs)
+	}
+	if electionTicks <= 0 {
+		return fmt.Errorf("--election-ticks must be > 0 (got %d)", electionTicks)
+	}
+	if heartbeatTicks <= 0 {
+		return fmt.Errorf("--heartbeat-ticks must be > 0 (got %d)", heartbeatTicks)
+	}
+	if heartbeatTicks >= electionTicks {
+		return fmt.Errorf("--heartbeat-ticks (%d) must be < --election-ticks (%d)", heartbeatTicks, electionTicks)
+	}
+	if proposalQueueSize < 0 {
+		return fmt.Errorf("--proposal-queue-size must be >= 0 (got %d)", proposalQueueSize)
+	}
+	if maxInflightMsgs < 0 {
+		return fmt.Errorf("--max-inflight-msgs must be >= 0 (got %d)", maxInflightMsgs)
+	}
+	return nil
 }

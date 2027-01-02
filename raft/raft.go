@@ -295,9 +295,9 @@ func (r *raftCore) syncLeaderProgressMaps() {
 // compaction discarded committed ConfChange entries, a later log truncation
 // recomputed membership from the bootstrap configuration.
 func (r *raftCore) snapshotBaseConf() ConfState {
-	snap, err := r.log.snapshot()
-	if err == nil && !snap.IsEmpty() && (len(snap.Metadata.ConfState.Voters) > 0 || len(snap.Metadata.ConfState.Learners) > 0) {
-		return snap.Metadata.ConfState.Clone()
+	meta, err := r.log.snapshotMetadata()
+	if err == nil && meta.Index > 0 && (len(meta.ConfState.Voters) > 0 || len(meta.ConfState.Learners) > 0) {
+		return meta.ConfState.Clone()
 	}
 	return r.initialConf.Clone()
 }
@@ -345,8 +345,8 @@ func (r *raftCore) recomputeConfState() {
 // changes take effect on append, so the live configuration may already include
 // a later, still-uncommitted change that could be truncated.
 func (r *raftCore) confStateAt(idx uint64) ConfState {
-	snap, _ := r.log.snapshot()
-	if !snap.IsEmpty() && idx <= snap.Metadata.Index {
+	meta, _ := r.log.snapshotMetadata()
+	if meta.Index > 0 && idx <= meta.Index {
 		return r.snapshotBaseConf()
 	}
 	base := r.snapshotBaseConf()
@@ -488,7 +488,7 @@ func (r *raftCore) softState() SoftState {
 func (r *raftCore) status() Status {
 	lastIdx := r.log.lastIndex()
 	lastTerm := r.log.lastTerm()
-	snap, _ := r.log.snapshot()
+	snapMeta, _ := r.log.snapshotMetadata()
 	var prog map[NodeID]ProgressState
 	if r.role == RoleLeader && len(r.progress) > 0 {
 		prog = make(map[NodeID]ProgressState, len(r.progress))
@@ -510,8 +510,8 @@ func (r *raftCore) status() Status {
 		FirstIndex:       r.log.firstIndex(),
 		LastIndex:        lastIdx,
 		LastTerm:         lastTerm,
-		SnapshotIndex:    snap.Metadata.Index,
-		SnapshotTerm:     snap.Metadata.Term,
+		SnapshotIndex:    snapMeta.Index,
+		SnapshotTerm:     snapMeta.Term,
 		ConfState:        r.confState(),
 		Removed:          r.removed,
 		UncommittedBytes: r.uncommittedSize,
@@ -1194,8 +1194,8 @@ func (r *raftCore) handleAppendEntries(m Message) {
 	}
 	resp.Term = r.term
 
-	snap, _ := r.log.snapshot()
-	snapIdx := snap.Metadata.Index
+	snapMeta, _ := r.log.snapshotMetadata()
+	snapIdx := snapMeta.Index
 
 	// Case 1: PrevLogIndex lies strictly before our compacted snapshot boundary.
 	if m.LogIndex < snapIdx {
